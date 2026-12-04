@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 // A fake Cache API that, like the real one, ignores #fragments when matching requests.
 const store = new Map();
 const keyOf = (r) => r.url.split('#')[0];
+let pieceMatches = 0;  // iPhone Safari reads a piece's whole body on match, so status checks must not match pieces
 globalThis.caches = {
   open: async () => ({
-    match: async (r) => (store.has(keyOf(r)) ? new Response(store.get(keyOf(r))) : undefined),
+    match: async (r) => { if (!r.url.endsWith('/size')) pieceMatches++; return store.has(keyOf(r)) ? new Response(store.get(keyOf(r))) : undefined; },
+    keys: async () => [...store.keys()].map((u) => new Request(u)),
     put: async (r, res) => { store.set(keyOf(r), new Uint8Array(await res.arrayBuffer())); },
   }),
 };
@@ -38,11 +40,13 @@ test('pieces a load cached count once the size is known, and finishing them need
   assert.deepEqual(await cachedFileInfo(key), { size: 0, stored: 0, complete: false }, 'no size record: unknown');
   assert.deepEqual(await cachedFileInfo(key, 'tilde-v1', { size }), { size, stored: size, complete: true });
   reads = 0;
+  pieceMatches = 0;
   const seen = [];
   await cacheFile(key, { source: src, size, onProgress: (d) => seen.push(d) });
   assert.equal(reads, 0, 'every piece was there and the size was given: nothing fetched');
-  assert.equal(seen.at(-1), size);
   assert.deepEqual(await cachedFileInfo(key), { size, stored: size, complete: true }, 'the size record is written');
+  assert.equal(pieceMatches, 0, 'checking and finishing a cached file opens no piece');
+  assert.equal(seen.at(-1), size);
 });
 
 test('a server that ignores Range: cacheFile takes the rest of the file in one request, with progress inside pieces', async () => {
