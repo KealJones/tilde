@@ -8,5 +8,7 @@ const REPO = {
 export async function weights(file) {
   const local = new URL('/models/' + file, location.href).href;
   const r = await fetch(local, { method: 'HEAD' }).catch(() => null);
-  return r?.ok ? local : `https://huggingface.co/${REPO[file]}/resolve/main/${file}`;
+  // A server that answers every path with a page (the phone relay, a 404 page sent as 200) doesn't count.
+  const isFile = r?.ok && !/text\/html/.test(r.headers.get('content-type') || '');
+  return isFile ? local : `https://huggingface.co/${REPO[file]}/resolve/main/${file}`;
 }
