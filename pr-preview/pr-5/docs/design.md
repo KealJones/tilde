@@ -38,7 +38,8 @@ frames does not buy memory.
    language models share `src/models/decoder.js` (loading, KV and conv state, submit sizing, the layer loop) and each
    file lists the modules its layers run (`norm`, `attention`, `shortconv`, `swiglu`, `add`, `add_norm`) plus three
    settings (q/k norm on or off, NeoX or Llama RoPE pairing, `rope_freqs` factors). A GQA model with 128-wide heads,
-   RMSNorm and SwiGLU is a table (Llama 3.2 3B, Mistral 7B and SmolLM2 1.7B are that shape); 64- or 256-wide heads,
+   RMSNorm and SwiGLU is a table (Llama 3.2 3B and Mistral 7B are that shape; SmolLM2 and Llama 3.2 1B have
+   64-wide heads, so they aren't yet); 64- or 256-wide heads,
    GELU, softcapping, a per-layer FFN width or anything else needs a new module or kernel first. Loading checks the
    GGUF has every tensor and key the table needs before any weights download.
 
