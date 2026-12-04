@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tilde QA</title>
+<style>
+  :root { color-scheme: light dark; font-family: -apple-system, system-ui, sans-serif; }
+  body { padding: max(12px, env(safe-area-inset-top)) 14px 14px; max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 4px 0; }
+  .tag { color: GrayText; font-size: 13px; margin: 0 0 10px; }
+  button { font: inherit; font-size: 16px; padding: 8px 14px; border-radius: 8px; border: 1px solid #8888; background: none; }
+  #verdict { font-size: 22px; font-weight: 600; margin: 12px 0; }
+  .pass { color: #1a8f3c; } .fail { color: #d03030; } .unsure { color: #b07800; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin: 8px 0 16px; }
+  td, th { border-bottom: 1px solid #8884; padding: 4px; text-align: left; vertical-align: top; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre-wrap; color: GrayText; }
+</style>
+<h1>Tilde QA</h1>
+<p class="tag" id="what"></p>
+<label><input type="checkbox" id="m-lfm3" checked> LFM3 1.7B (1.05 GB)</label><br>
+<label><input type="checkbox" id="m-qwen3" checked> Qwen3 0.6B (0.43 GB)</label><br>
+<label><input type="checkbox" id="m-gemma3" checked> Gemma 3 1B (0.72 GB)</label><br><br>
+<button id="run">Run QA</button>
+<div id="verdict"></div>
+<div id="results"></div>
+<div id="log"></div>
+<script type="module">
+// Runs this copy of Tilde with real weights on this device: loads each model, reads a short and a long prompt
+// (the long one passes LFM3's 256-token sliding window and uses the fused prompt attention), generates greedily.
+// On a PR preview it first runs the deployed main build the same way, frees it, then this one, and checks the
+// tokens match, and the final logits too when both builds split the prompt into the same passes. Tilde sizes its
+// passes by measuring the device, so two runs can split differently, and a different split takes different
+// kernels (not a bug, but the logits drift).
+const HF = 'https://huggingface.co/';
+const MODELS = {
+  lfm3: { name: 'LFM3 1.7B', url: HF + 'LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf' },
+  qwen3: { name: 'Qwen3 0.6B', url: HF + 'ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_0.gguf' },
+  // Gemma wants its <bos> first (llama.cpp adds it); generate() doesn't add one to a raw prompt, so the prompt does.
+  gemma3: { name: 'Gemma 3 1B', url: HF + 'unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_0.gguf', prefix: '<bos>' },
+};
+const PARA = 'Tilde runs small language models in the browser on WebGPU. It streams each tensor of a GGUF file into GPU '
+  + 'memory through a small staging buffer, so the whole file is never held in memory at once. Work is split into '
+  + 'short GPU submits, sized by measuring how long each one takes, because Safari on the iPhone stops the GPU when a '
+  + 'single command buffer runs for about three seconds. ';
+const PROMPTS = [
+  { name: 'short', text: 'The capital of France is' },
+  { name: 'long', text: PARA.repeat(4) + '\n\nIn one sentence, the text above is about' },
+];
+const GEN = 16;
+
+const qs = new URLSearchParams(location.search);
+const [root, pr] = location.pathname.split('/pr-preview/');
+const prNum = pr?.split('/')[0];
+const $ = (id) => document.getElementById(id);
+const log = (s) => { $('log').textContent += s + '\n'; console.log(s); };
+const version = await fetch('../version.txt').then((r) => (r.ok ? r.text() : '')).catch(() => '');
+$('what').textContent = prNum
+  ? `Preview of ${prNum} (${version.trim().slice(0, 7) || 'unknown commit'}), checked against main at ${root}/.`
+  : 'This build only (open it from a PR preview to compare with main).';
+
+// One model, one build: load, read both prompts, generate, free the GPU.
+async function runBuild(lib, model) {
+  const { Tilde } = await import(lib);
+  let t0 = performance.now();
+  let llm = null;
+  try {
+    llm = await Tilde.load(model.url); // the app's defaults, so QA runs what users run
+  } catch (e) {
+    // A model this PR adds: main reads the header and says it doesn't run that architecture, before any weights.
+    if (/doesn't run ".*" models yet/.test(e.message)) return { unsupported: e.message };
+    throw e;
+  }
+  // Tokens per forward pass, in order: how this run split the prompt (and then 1s for the generated tokens).
+  let split = [];
+  const m = llm.model, fwd = m.forward.bind(m);
+  m.forward = (tokens) => { split.push(tokens.length); return fwd(tokens); };
+  const loadS = (performance.now() - t0) / 1000;
+  const out = { loadS, prompts: [] };
+  try {
+    for (const p of PROMPTS) {
+      let tRead = 0, read = 0, ids = [];
+      split = [];
+      t0 = performance.now();
+      const text = await llm.generate((model.prefix || '') + p.text, {
+        temperature: 0, repeatPenalty: 1, maxTokens: GEN,
+        onRead: (r) => { tRead = performance.now(); read = r.read; },
+        onToken: (_, id) => ids.push(id),
+      });
+      const tEnd = performance.now();
+      out.prompts.push({
+        name: p.name, text, ids, read, split, logits: await llm.model.logits(),
+        readTokS: read / ((tRead - t0) / 1000), genTokS: ids.length / ((tEnd - tRead) / 1000),
+      });
+    }
+    out.peakMB = Math.round(llm.gpu.peak / 2 ** 20);
+  } finally {
+    // Free every buffer, and give Safari a moment to hand the memory back before the next 1 GB load.
+    llm?.gpu.device.destroy();
+    llm = null;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return out;
+}
+
+const passes = (split) => split.filter((t) => t > 1).join('+') || '1s only';
+
+const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+
+$('run').onclick = async () => {
+  $('run').disabled = true;
+  $('verdict').textContent = 'Running…';
+  $('results').innerHTML = ''; $('log').textContent = '';
+  const verdicts = [];
+  try {
+    for (const [id, model] of Object.entries(MODELS)) {
+      if (!$('m-' + id).checked) continue;
+      // Main first and freed before this build loads: two 1 GB models at once can get the tab killed on an iPhone.
+      let ref = null;
+      if (prNum && !qs.has('noref')) {
+        log(`${model.name}: loading main`);
+        ref = await runBuild(`${root}/src/index.js`, model);
+        if (ref.unsupported) { log(`${model.name}: main doesn't run it, so this build is checked on its own`); ref = null; }
+      }
+      log(`${model.name}: loading this build`);
+      const mine = await runBuild('../src/index.js', model);
+      const rows = mine.prompts.map((p, i) => {
+        const r = ref?.prompts[i];
+        const same = !r || (p.ids.length === r.ids.length && p.ids.every((t, j) => t === r.ids[j]));
+        const sameSplit = r && passes(p.split) === passes(r.split);
+        let maxd = 0;
+        if (sameSplit) for (let j = 0; j < p.logits.length; j++) maxd = Math.max(maxd, Math.abs(p.logits[j] - r.logits[j]));
+        const sane = p.ids.length > 0 && (p.name !== 'short' || /Paris/.test(p.text));
+        // Different splits: the tokens must still match, the logits can't be held to 1e-3; if the tokens differ too,
+        // the run can't tell a bug from the split, so it's inconclusive rather than a fail.
+        const v = !sane ? 'fail' : !r ? 'pass' : sameSplit ? (same && maxd < 1e-3 ? 'pass' : 'fail') : same ? 'pass' : 'inconclusive';
+        verdicts.push(v);
+        const vsMain = !r ? '–' : `${same ? 'same tokens' : 'DIFFERENT: ' + esc(JSON.stringify(r.text))}, `
+          + (sameSplit ? `same passes (${passes(p.split)}), max |logit diff| ${maxd.toPrecision(2)}` : `passes differ (this ${passes(p.split)}, main ${passes(r.split)}), logits not compared`);
+        return `<tr><td>${p.name} (${p.read} tok)</td><td>${esc(JSON.stringify(p.text))}</td>
+          <td>${p.readTokS.toFixed(0)} / ${p.genTokS.toFixed(1)}</td><td>${vsMain}</td>
+          <td class="${v === 'pass' ? 'pass' : v === 'fail' ? 'fail' : 'unsure'}">${v === 'pass' ? 'pass' : v === 'fail' ? 'FAIL' : 'inconclusive'}</td></tr>`;
+      });
+      $('results').insertAdjacentHTML('beforeend', `<h3>${model.name}</h3>
+        <p class="tag">load ${mine.loadS.toFixed(1)} s, peak ${mine.peakMB} MB${ref ? `; main: load ${ref.loadS.toFixed(1)} s, peak ${ref.peakMB} MB` : ''}</p>
+        <table><tr><th>prompt</th><th>generated</th><th>read / gen tok/s</th><th>vs main</th><th></th></tr>${rows.join('')}</table>`);
+    }
+    const ok = verdicts.length > 0 && verdicts.every((v) => v === 'pass');
+    const unsure = !verdicts.includes('fail') && verdicts.includes('inconclusive');
+    $('verdict').innerHTML = ok ? '<span class="pass">PASS</span>'
+      : unsure ? '<span class="unsure">INCONCLUSIVE: the builds split a prompt differently and the tokens differ, run it again</span>'
+      : '<span class="fail">FAIL</span>';
+    window.__result = { ok, unsure };
+  } catch (e) {
+    log('ERROR ' + (e.stack || e));
+    $('verdict').innerHTML = '<span class="fail">ERROR</span>';
+    window.__result = { ok: false, error: String(e) };
+  }
+  $('run').disabled = false;
+};
+if (qs.has('auto')) $('run').click();
+</script>
