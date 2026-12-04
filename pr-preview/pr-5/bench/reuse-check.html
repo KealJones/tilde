@@ -7,12 +7,13 @@
 // give the same greedy tokens as reading the prompt from scratch. Then a side sequence runs in between and the main
 // conversation carries on as if it never happened.
 import { Tilde } from '../src/index.js';
+import { weights } from './weights.js';
 const qs = new URLSearchParams(location.search);
 const log = (...a) => { const s = a.join(' '); document.getElementById('log').textContent += s + '\n'; console.log(s); };
 const abs = (p) => new URL(p, location.href).href;
 const greedy = { temperature: 0, repeatPenalty: 1, maxTokens: Number(qs.get('gen') || 2) };
 try {
-  const llm = await Tilde.load(abs(qs.get('model') || '/models/LFM3-1.7B-QAD-Q4_0.gguf'), { cache: false, ctx: 256, chunk: 64 });
+  const llm = await Tilde.load(qs.get('model') ? abs(qs.get('model')) : await weights('LFM3-1.7B-QAD-Q4_0.gguf'), { cache: false, ctx: 256, chunk: 64 });
   const m = llm.model, tk = llm.tokenizer;
   const bos = tk.tokens[tk.bos];
   const turn = (q) => `${bos}<|im_start|>user\n${q}<|im_end|>\n<|im_start|>assistant\n<think></think>`;
