@@ -19,6 +19,7 @@ import { Istft, sampleCode, wav, SPEECH_RATE, trimSilence, chunkSentences, ClipP
 const ARCHS = {
   lfm3: () => import('./models/lfm3.js').then((m) => m.LFM3),
   qwen3: () => import('./models/qwen3.js').then((m) => m.Qwen3),
+  gemma3: () => import('./models/gemma3.js').then((m) => m.Gemma3),
 };
 const vision = () => import('./models/lfm3vl.js').then((m) => m.LFM3Vision);
 const audio = () => import('./models/lfm3a.js').then((m) => m.LFM3Audio);
@@ -39,6 +40,9 @@ export async function loadKokoro(backbone, mmproj, { gpu, cache = true, onProgre
 export const architectures = Object.keys(ARCHS);
 
 export { openGpu, httpSource, Tokenizer, cachedSource, clearCache, cacheFile, cachedFileInfo, removeCachedFile, patchify, logMel, decodeAudio, parseWav, wav, SPEECH_RATE, trimSilence, chunkSentences, ClipPlayer, readVideo, frameTimes };
+
+/** Tokens that end a reply besides EOS: ChatML's and Gemma's end of turn. */
+const END_OF_TURN = new Set(['<|im_end|>', '<end_of_turn>']);
 
 const roundEven = (x) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 ? r - 1 : r; };
 
@@ -96,6 +100,7 @@ export class Tilde {
    * @param {{ role: string, content: string | any[] }[]} messages
    */
   formatChat(messages, { thinking = true } = {}) {
+    if (this.model.constructor.chat === 'gemma') return this.#gemmaChat(messages);
     const parts = [this.tokenizer.bos === undefined ? '' : this.tokenizer.tokens[this.tokenizer.bos]];
     const push = (x) => { if (typeof x === 'string' && typeof parts.at(-1) === 'string') parts[parts.length - 1] += x; else parts.push(x); };
     const content = (c) => {
@@ -118,6 +123,23 @@ export class Tilde {
     });
     push('<|im_start|>assistant\n' + (thinking ? '<think>' : '<think></think>'));
     return parts.length === 1 ? parts[0] : parts;
+  }
+
+  // Gemma's template: <start_of_turn>user|model … <end_of_turn>, no system role (a system message opens the first
+  // user turn, as the GGUF's chat_template does), text only.
+  #gemmaChat(messages) {
+    let out = this.tokenizer.tokens[this.tokenizer.bos], sys = '';
+    const text = (c) => (Array.isArray(c) ? c.map((p) => {
+      if (typeof p === 'string') return p;
+      if (p.type && p.type !== 'text') throw new Error(`Gemma 3 1B takes text only, not ${p.type}`);
+      return String(p.text ?? '');
+    }).join('') : String(c ?? ''));
+    for (const m of messages) {
+      if (m.role === 'system') { sys = text(m.content) + '\n\n'; continue; }
+      out += `<start_of_turn>${m.role === 'assistant' ? 'model' : m.role}\n${sys}${text(m.content).trim()}<end_of_turn>\n`;
+      sys = '';
+    }
+    return out + '<start_of_turn>model\n';
   }
 
   /** Chat completion: formats, generates, returns the reply text. */
@@ -179,7 +201,7 @@ export class Tilde {
     for (let n = 0; n < o.maxTokens; n++) {
       if (o.signal?.aborted) break;
       const id = sampleCandidates(await m.candidates(), this.history.slice(-64).filter((t) => typeof t === 'number'), o);
-      if (id === this.tokenizer.eos || this.tokenizer.tokens[id] === '<|im_end|>') break;
+      if (id === this.tokenizer.eos || END_OF_TURN.has(this.tokenizer.tokens[id])) break;
       const piece = next(id);
       text += piece;
       o.onToken?.(piece, id);

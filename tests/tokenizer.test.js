@@ -24,3 +24,33 @@ test('streaming decode keeps an emoji split across tokens whole', () => {
   const next = tok.decoder();
   assert.deepEqual([0, 1, 2, 3, 4].map(next), ['Hi', ' ', '', '👋', '!']);
 });
+
+// SentencePiece (llama.cpp's SPM, Gemma's tokenizer.ggml.model "llama") on a small made-up vocabulary.
+function spm(extra = {}) {
+  const v = [
+    ['<unk>', 0, 2], ['<bos>', 0, 3], ['<start_of_turn>', 0, 3], ['\n\n', 0, 4], ['<0xC3>', 0, 6], ['<0xA9>', 0, 6],
+    ['h', -10, 1], ['e', -10, 1], ['l', -10, 1], ['o', -10, 1], ['a', -10, 1], ['b', -10, 1], ['▁', -10, 1], ['\n', -10, 1],
+    ['he', -3, 1], ['ll', -2, 1], ['lo', -1, 1], ['llo', -1.5, 1], ['aa', -1, 1], ['▁b', -2, 1], ['▁h', -9, 1],
+    ...(extra.hello ? [['hello', -0.5, 1]] : []),
+  ];
+  return new Tokenizer({ model: 'llama', tokens: v.map((x) => x[0]), scores: v.map((x) => x[1]), types: v.map((x) => x[2]), bos: 1, addSpacePrefix: false, ...extra.opts });
+}
+const pieces = (tok, ids) => ids.map((i) => tok.tokens[i]);
+
+test('SPM merges the highest-scoring pair first, leftmost on ties', () => {
+  // lo (-1) → l·lo = llo (-1.5) → he (-3); the stale ll (-2) is skipped. With "hello" in the vocab it merges once more.
+  assert.deepEqual(pieces(spm(), spm().encode('hello')), ['he', 'llo']);
+  assert.deepEqual(pieces(spm({ hello: true }), spm({ hello: true }).encode('hello')), ['hello']);
+  assert.deepEqual(pieces(spm(), spm().encode('aaa')), ['aa', 'a']);
+});
+
+test('SPM writes spaces as ▁, falls back to bytes, and matches specials anywhere', () => {
+  const tok = spm();
+  assert.deepEqual(pieces(tok, tok.encode('a b')), ['a', '▁b']);
+  assert.deepEqual(pieces(tok, tok.encode('hé')), ['h', '<0xC3>', '<0xA9>']);
+  assert.deepEqual(pieces(tok, tok.encode('<bos><start_of_turn>he\n\nb')), ['<bos>', '<start_of_turn>', 'he', '\n\n', 'b']);
+  assert.equal(tok.decode(tok.encode('he b é')), 'he b é');
+  // add_space_prefix: a space before the text at the start and after each special token.
+  const pre = spm({ opts: { addSpacePrefix: true } });
+  assert.deepEqual(pieces(pre, pre.encode('b<bos>b')), ['▁b', '<bos>', '▁b']);
+});

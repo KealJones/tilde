@@ -18,7 +18,8 @@
 <h1>Tilde QA</h1>
 <p class="tag" id="what"></p>
 <label><input type="checkbox" id="m-lfm3" checked> LFM3 1.7B (1.05 GB)</label><br>
-<label><input type="checkbox" id="m-qwen3" checked> Qwen3 0.6B (0.43 GB)</label><br><br>
+<label><input type="checkbox" id="m-qwen3" checked> Qwen3 0.6B (0.43 GB)</label><br>
+<label><input type="checkbox" id="m-gemma3" checked> Gemma 3 1B (0.72 GB)</label><br><br>
 <button id="run">Run QA</button>
 <div id="verdict"></div>
 <div id="results"></div>
@@ -34,6 +35,8 @@ const HF = 'https://huggingface.co/';
 const MODELS = {
   lfm3: { name: 'LFM3 1.7B', url: HF + 'LiquidAI/LFM3-1.7B-GGUF/resolve/main/LFM3-1.7B-QAD-Q4_0.gguf' },
   qwen3: { name: 'Qwen3 0.6B', url: HF + 'ggml-org/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_0.gguf' },
+  // Gemma wants its <bos> first (llama.cpp adds it); generate() doesn't add one to a raw prompt, so the prompt does.
+  gemma3: { name: 'Gemma 3 1B', url: HF + 'unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_0.gguf', prefix: '<bos>' },
 };
 const PARA = 'Tilde runs small language models in the browser on WebGPU. It streams each tensor of a GGUF file into GPU '
   + 'memory through a small staging buffer, so the whole file is never held in memory at once. Work is split into '
@@ -60,7 +63,13 @@ async function runBuild(lib, model) {
   const { Tilde } = await import(lib);
   let t0 = performance.now();
   let llm = null;
-  llm = await Tilde.load(model.url); // the app's defaults, so QA runs what users run
+  try {
+    llm = await Tilde.load(model.url); // the app's defaults, so QA runs what users run
+  } catch (e) {
+    // A model this PR adds: main reads the header and says it doesn't run that architecture, before any weights.
+    if (/doesn't run ".*" models yet/.test(e.message)) return { unsupported: e.message };
+    throw e;
+  }
   // Tokens per forward pass, in order: how this run split the prompt (and then 1s for the generated tokens).
   let split = [];
   const m = llm.model, fwd = m.forward.bind(m);
@@ -72,7 +81,7 @@ async function runBuild(lib, model) {
       let tRead = 0, read = 0, ids = [];
       split = [];
       t0 = performance.now();
-      const text = await llm.generate(p.text, {
+      const text = await llm.generate((model.prefix || '') + p.text, {
         temperature: 0, repeatPenalty: 1, maxTokens: GEN,
         onRead: (r) => { tRead = performance.now(); read = r.read; },
         onToken: (_, id) => ids.push(id),
@@ -110,6 +119,7 @@ $('run').onclick = async () => {
       if (prNum && !qs.has('noref')) {
         log(`${model.name}: loading main`);
         ref = await runBuild(`${root}/src/index.js`, model);
+        if (ref.unsupported) { log(`${model.name}: main doesn't run it, so this build is checked on its own`); ref = null; }
       }
       log(`${model.name}: loading this build`);
       const mine = await runBuild('../src/index.js', model);

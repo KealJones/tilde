@@ -156,46 +156,48 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   }
 }`;
 
-/** NeoX RoPE in place on [T, H, 128]; θ_i = pos · base^(-2i/128) / factor_i. */
-export const rope = /* wgsl */ `
+/** NeoX RoPE in place on [T, H, D] (D-wide heads, default 128); θ_i = pos · base^(-2i/D) / factor_i. */
+export const ropeFor = (D = 128) => /* wgsl */ `
 struct P { H: u32, pos0: u32, base: f32, pad: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> V: array<f32>;
 @group(0) @binding(2) var<storage, read> factors: array<f32>;
-@compute @workgroup_size(64)
+@compute @workgroup_size(${D / 2})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
   let t = wid.x / p.H;
-  let base = wid.x * 128u;
+  let base = wid.x * ${D}u;
   let i = lid.x;
-  let theta = f32(p.pos0 + t) * pow(p.base, -2.0 * f32(i) / 128.0) / factors[i];
+  let theta = f32(p.pos0 + t) * pow(p.base, -2.0 * f32(i) / ${D}.0) / factors[i];
   let c = cos(theta); let s = sin(theta);
-  let a = V[base + i]; let b = V[base + i + 64u];
+  let a = V[base + i]; let b = V[base + i + ${D / 2}u];
   V[base + i] = a * c - b * s;
-  V[base + i + 64u] = a * s + b * c;
+  V[base + i + ${D / 2}u] = a * s + b * c;
 }`;
+export const rope = ropeFor(128);
 
-/** RoPE with Llama's pairing (llama.cpp's NORM type): rotates dims 2i and 2i+1 of each 128-wide head; `rope` pairs i
- * and i+64 (NEOX). Same uniforms and bindings as `rope`. */
-export const ropeNormal = /* wgsl */ `
+/** RoPE with Llama's pairing (llama.cpp's NORM type): rotates dims 2i and 2i+1 of each D-wide head; `rope` pairs i
+ * and i+D/2 (NEOX). Same uniforms and bindings as `rope`. */
+export const ropeNormalFor = (D = 128) => /* wgsl */ `
 struct P { H: u32, pos0: u32, base: f32, pad: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> V: array<f32>;
 @group(0) @binding(2) var<storage, read> factors: array<f32>;
-@compute @workgroup_size(64)
+@compute @workgroup_size(${D / 2})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
   let t = wid.x / p.H;
-  let base = wid.x * 128u;
+  let base = wid.x * ${D}u;
   let i = lid.x;
-  let theta = f32(p.pos0 + t) * pow(p.base, -2.0 * f32(i) / 128.0) / factors[i];
+  let theta = f32(p.pos0 + t) * pow(p.base, -2.0 * f32(i) / ${D}.0) / factors[i];
   let c = cos(theta); let s = sin(theta);
   let a = V[base + 2u * i]; let b = V[base + 2u * i + 1u];
   V[base + 2u * i] = a * c - b * s;
   V[base + 2u * i + 1u] = a * s + b * c;
 }`;
+export const ropeNormal = ropeNormalFor(128);
 
-/** Writes K and V rows [T, KVH, 128] into ring caches of `slots` slots at position pos0 + t, as f16 pairs in u32
+/** Writes K and V rows [T, KVH, D] into ring caches of `slots` slots at position pos0 + t, as f16 pairs in u32
  * (llama.cpp's default KV type, and half the memory). */
-export const kvWriteFor = (KVH) => /* wgsl */ `
+export const kvWriteFor = (KVH, D = 128) => /* wgsl */ `
 struct P { pos0: u32, slots: u32, pad0: u32, pad1: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> K: array<f32>;
@@ -206,13 +208,19 @@ struct P { pos0: u32, slots: u32, pad0: u32, pad1: u32 }
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
   let t = wid.x;
   let slot = (p.pos0 + t) % p.slots;
-  for (var i = lid.x; i < ${KVH * 64}u; i += 128u) {
-    let s = t * ${KVH * 128}u + 2u * i;
-    KC[slot * ${KVH * 64}u + i] = pack2x16float(vec2<f32>(K[s], K[s + 1u]));
-    VC[slot * ${KVH * 64}u + i] = pack2x16float(vec2<f32>(Vv[s], Vv[s + 1u]));
+  for (var i = lid.x; i < ${KVH * D / 2}u; i += 128u) {
+    let s = t * ${KVH * D}u + 2u * i;
+    KC[slot * ${KVH * D / 2}u + i] = pack2x16float(vec2<f32>(K[s], K[s + 1u]));
+    VC[slot * ${KVH * D / 2}u + i] = pack2x16float(vec2<f32>(Vv[s], Vv[s + 1u]));
   }
 }`;
 export const kvWrite = kvWriteFor(4);
+
+// 1/√D as a WGSL literal (128 keeps the digits the kernels were written with).
+const invSqrt = (D) => (D === 128 ? '0.08838834764831845' : String(1 / Math.sqrt(D)));
+
+/** Bytes of workgroup memory attnFlashFor(·, ·, ·, D) needs: 16 query rows, a 16-key K/V tile and 16×16 scores. */
+export const flashBytes = (D) => 4 * (16 * D + 16 * (D / 2 + 1) + 256);
 
 // Position held by cache slot j once positions up to maxPos are written (ring of 'slots').
 const SLOTPOS = /* wgsl */ `
@@ -221,8 +229,8 @@ fn slotPos(j: u32, maxPos: u32, slots: u32) -> i32 {
   return i32(maxPos) - i32(back);
 }`;
 
-/** S[t·H+h, j] = q·k / √128 with causal and window masks (−inf when hidden); H query heads share KVH KV heads. */
-export const attnScoresFor = (H, KVH) => /* wgsl */ `
+/** S[t·H+h, j] = q·k / √D with causal and window masks (−inf when hidden); H query heads share KVH KV heads. */
+export const attnScoresFor = (H, KVH, D = 128) => /* wgsl */ `
 struct P { pos0: u32, T: u32, slots: u32, L: u32, window: u32, sStride: u32, pad0: u32, pad1: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> Q: array<f32>;
@@ -239,13 +247,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let kp = slotPos(j, p.pos0 + p.T - 1u, p.slots);
   var s = -3.0e38;
   if (kp >= 0 && kp <= qp && u32(qp - kp) < p.window) {
-    let qb = th * 128u; let kb = j * ${KVH * 128}u + (h / ${H / KVH}u) * 128u;
+    let qb = th * ${D}u; let kb = j * ${KVH * D}u + (h / ${H / KVH}u) * ${D}u;
     var acc = 0.0;
-    for (var d = 0u; d < 64u; d++) {
+    for (var d = 0u; d < ${D / 2}u; d++) {
       let k = unpack2x16float(KC[kb / 2u + d]);
       acc += Q[qb + 2u * d] * k.x + Q[qb + 2u * d + 1u] * k.y;
     }
-    s = acc * 0.08838834764831845;
+    s = acc * ${invSqrt(D)};
   }
   S[th * p.sStride + j] = s;
 }`;
@@ -274,34 +282,35 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
 }`;
 
 /** O[t, h, :] = sigmoid(G[t, h]) · Σ_j P[t·H+h, j] · V[j, h/(H/KVH), :]; without `gated`, no G and no sigmoid. */
-export const attnOutFor = (H, KVH, gated = true) => /* wgsl */ `
+export const attnOutFor = (H, KVH, gated = true, D = 128) => /* wgsl */ `
 struct P { L: u32, sStride: u32, pad0: u32, pad1: u32 }
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> S: array<f32>;
 @group(0) @binding(2) var<storage, read> VC: array<u32>;
 ${gated ? `@group(0) @binding(3) var<storage, read> G: array<f32>;
 @group(0) @binding(4) var<storage, read_write> O: array<f32>;` : '@group(0) @binding(3) var<storage, read_write> O: array<f32>;'}
-@compute @workgroup_size(128)
+@compute @workgroup_size(${D})
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
   let th = wid.x; let h = th % ${H}u; let d = lid.x;
   var acc = 0.0;
   for (var j = 0u; j < p.L; j++) {
     let w = S[th * p.sStride + j];
-    if (w != 0.0) { let e = j * ${KVH * 128}u + (h / ${H / KVH}u) * 128u + d; let v = unpack2x16float(VC[e / 2u]); acc += w * select(v.x, v.y, (e & 1u) == 1u); }
+    if (w != 0.0) { let e = j * ${KVH * D}u + (h / ${H / KVH}u) * ${D}u + d; let v = unpack2x16float(VC[e / 2u]); acc += w * select(v.x, v.y, (e & 1u) == 1u); }
   }
 ${gated ? `  let g = 1.0 / (1.0 + exp(-G[th]));
-  O[th * 128u + d] = acc * g;` : '  O[th * 128u + d] = acc;'}
+  O[th * ${D}u + d] = acc * g;` : `  O[th * ${D}u + d] = acc;`}
 }`;
 export const attnOut = attnOutFor(16, 4);
 
 /**
- * Fused prompt attention (flash style): O[t, h, :] = softmax(q·K / √128, masked) · V, times sigmoid(G[t, h]) when `gated`.
+ * Fused prompt attention (flash style): O[t, h, :] = softmax(q·K / √D, masked) · V, times sigmoid(G[t, h]) when `gated`.
+ * D-wide heads (default 128); workgroup memory is flashBytes(D), over WebGPU's 16 KB default above D = 128.
  * One workgroup per KV head and 16 query rows (16/G tokens × the G = H/KVH heads sharing that KV head). K and V stream
  * through shared memory 16 keys at a time with a running max and sum, so the T×H×L score matrix is never written.
  * Same masks as attnScoresFor (causal, window, ring slots). Grid: [ceil(T / (16/G)), KVH].
  */
-export const attnFlashFor = (H, KVH, gated = true) => {
-  const G = H / KVH, BT = 16 / G;
+export const attnFlashFor = (H, KVH, gated = true, D = 128) => {
+  const G = H / KVH, BT = 16 / G, P = D / 2, N = D / 32;
   return /* wgsl */ `
 struct P { pos0: u32, T: u32, slots: u32, L: u32, window: u32, pad0: u32, pad1: u32, pad2: u32 }
 @group(0) @binding(0) var<uniform> p: P;
@@ -311,26 +320,26 @@ struct P { pos0: u32, T: u32, slots: u32, L: u32, window: u32, pad0: u32, pad1: 
 ${gated ? `@group(0) @binding(4) var<storage, read> Gt: array<f32>;
 @group(0) @binding(5) var<storage, read_write> O: array<f32>;` : '@group(0) @binding(4) var<storage, read_write> O: array<f32>;'}
 ${SLOTPOS}
-var<workgroup> Qs: array<f32, 2048>;  // 16 rows × 128
-var<workgroup> KV: array<u32, 1040>;  // 16 keys × 64 f16 pairs, row stride 65 (no bank conflicts); K, then V
+var<workgroup> Qs: array<f32, ${16 * D}>;  // 16 rows × ${D}
+var<workgroup> KV: array<u32, ${16 * (P + 1)}>;  // 16 keys × ${P} f16 pairs, row stride ${P + 1} (no bank conflicts); K, then V
 var<workgroup> Ps: array<f32, 256>;   // 16 rows × 16 scores
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
   let i = lid.x; let kvh = wid.y; let t0 = wid.x * ${BT}u;
-  for (var e = i; e < 2048u; e += 256u) {
-    let r = e / 128u; let t = t0 + r / ${G}u; let h = kvh * ${G}u + r % ${G}u;
-    Qs[e] = select(0.0, Q[min((t * ${H}u + h) * 128u + e % 128u, arrayLength(&Q) - 1u)], t < p.T);
+  for (var e = i; e < ${16 * D}u; e += 256u) {
+    let r = e / ${D}u; let t = t0 + r / ${G}u; let h = kvh * ${G}u + r % ${G}u;
+    Qs[e] = select(0.0, Q[min((t * ${H}u + h) * ${D}u + e % ${D}u, arrayLength(&Q) - 1u)], t < p.T);
   }
   let r = i / 16u; let c = i % 16u;  // scores: row r, key c; output: row r, dim pairs c + 16n
   let qp = i32(p.pos0 + t0 + r / ${G}u);
   let maxPos = p.pos0 + p.T - 1u;
-  var acc = array<vec2<f32>, 4>(vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0), vec2<f32>(0.0));
+  var acc = array<vec2<f32>, ${N}>(${Array(N).fill('vec2<f32>(0.0)').join(', ')});
   var m = -3.0e38; var l = 0.0;
   for (var j0 = 0u; j0 < p.L; j0 += 16u) {
     workgroupBarrier();
-    for (var e = i; e < 1024u; e += 256u) {
-      let j = j0 + e / 64u;
-      KV[(e / 64u) * 65u + e % 64u] = select(0u, KC[min(j, p.L - 1u) * ${KVH * 64}u + kvh * 64u + e % 64u], j < p.L);
+    for (var e = i; e < ${16 * P}u; e += 256u) {
+      let j = j0 + e / ${P}u;
+      KV[(e / ${P}u) * ${P + 1}u + e % ${P}u] = select(0u, KC[min(j, p.L - 1u) * ${KVH * P}u + kvh * ${P}u + e % ${P}u], j < p.L);
     }
     workgroupBarrier();
     let j = j0 + c;
@@ -338,17 +347,17 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let kp = slotPos(j, maxPos, p.slots);
     if (j < p.L && kp >= 0 && kp <= qp && u32(qp - kp) < p.window) {
       var a = 0.0;
-      for (var d = 0u; d < 64u; d++) {
-        let k = unpack2x16float(KV[c * 65u + d]);
-        a += Qs[r * 128u + 2u * d] * k.x + Qs[r * 128u + 2u * d + 1u] * k.y;
+      for (var d = 0u; d < ${P}u; d++) {
+        let k = unpack2x16float(KV[c * ${P + 1}u + d]);
+        a += Qs[r * ${D}u + 2u * d] * k.x + Qs[r * ${D}u + 2u * d + 1u] * k.y;
       }
-      s = a * 0.08838834764831845;
+      s = a * ${invSqrt(D)};
     }
     Ps[i] = s;
     workgroupBarrier();
-    for (var e = i; e < 1024u; e += 256u) {
-      let jv = j0 + e / 64u;
-      KV[(e / 64u) * 65u + e % 64u] = select(0u, VC[min(jv, p.L - 1u) * ${KVH * 64}u + kvh * 64u + e % 64u], jv < p.L);
+    for (var e = i; e < ${16 * P}u; e += 256u) {
+      let jv = j0 + e / ${P}u;
+      KV[(e / ${P}u) * ${P + 1}u + e % ${P}u] = select(0u, VC[min(jv, p.L - 1u) * ${KVH * P}u + kvh * ${P}u + e % ${P}u], jv < p.L);
     }
     workgroupBarrier();
     // Every thread of row r keeps the same running max and sum (same inputs, same order).
@@ -356,13 +365,13 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     for (var k = 0u; k < 16u; k++) { mn = max(mn, Ps[r * 16u + k]); }
     let corr = exp(m - mn);
     l *= corr;
-    for (var n = 0u; n < 4u; n++) { acc[n] *= corr; }
+    for (var n = 0u; n < ${N}u; n++) { acc[n] *= corr; }
     for (var k = 0u; k < 16u; k++) {
       let sv = Ps[r * 16u + k];
       if (sv > -1.0e38) {
         let w = exp(sv - mn);
         l += w;
-        for (var n = 0u; n < 4u; n++) { acc[n] += w * unpack2x16float(KV[k * 65u + c + 16u * n]); }
+        for (var n = 0u; n < ${N}u; n++) { acc[n] += w * unpack2x16float(KV[k * ${P + 1}u + c + 16u * n]); }
       }
     }
     m = mn;
@@ -371,9 +380,9 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   if (t < p.T) {
     let th = t * ${H}u + h;
     let g = ${gated ? '1.0 / (1.0 + exp(-Gt[th]))' : '1.0'} / l;
-    for (var n = 0u; n < 4u; n++) {
+    for (var n = 0u; n < ${N}u; n++) {
       let d = 2u * (c + 16u * n);
-      O[th * 128u + d] = acc[n].x * g; O[th * 128u + d + 1u] = acc[n].y * g;
+      O[th * ${D}u + d] = acc[n].x * g; O[th * ${D}u + d + 1u] = acc[n].y * g;
     }
   }
 }`;
@@ -417,6 +426,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (i >= p.n) { return; }
   let g = G[i];
   G[i] = g / (1.0 + exp(-g)) * U[i];
+}`;
+
+/** G = gelu(G) ⊙ U (tanh approximation, as llama.cpp's ggml_gelu), elementwise over n values. */
+export const geglu = /* wgsl */ `
+struct P { n: u32, pad0: u32, pad1: u32, pad2: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> G: array<f32>;
+@group(0) @binding(2) var<storage, read> U: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.y * 65535u * 256u + gid.x;
+  if (i >= p.n) { return; }
+  let x = G[i];
+  // tanh(u) = 1 - 2 / (exp(2u) + 1), clamped so exp stays finite
+  let u = clamp(0.7978845608028654 * (x + 0.044715 * x * x * x), -15.0, 15.0);
+  G[i] = 0.5 * x * (2.0 - 2.0 / (exp(2.0 * u) + 1.0)) * U[i];
+}`;
+
+/** X *= s, elementwise over n values (s is an f32 in the uniforms). */
+export const scale = /* wgsl */ `
+struct P { n: u32, s: f32, pad0: u32, pad1: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> X: array<f32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.y * 65535u * 256u + gid.x;
+  if (i < p.n) { X[i] *= p.s; }
 }`;
 
 // ───────────── Shared by the Omni senses (encoders run all positions at once, non-causal) ─────────────

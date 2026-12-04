@@ -30,7 +30,7 @@ Push straight to main. Commits are authored as Keal Jones with Claude as co-auth
 GitHub Pages serves the `gh-pages` branch: `.github/workflows/deploy.yml` copies main there on every push (after
 `npm test`), and `pr-preview.yml` puts each PR at `https://kealjones.com/tilde/pr-preview/pr-<n>/` (also reachable
 through the phone relay at `/tilde/pr-preview/pr-<n>/…`). Bigger or riskier changes go in a PR so they can be tried
-on the phone first. The README, `bench/index.html`, the PR template and a bot comment on each PR all point to `bench/qa.html`, which loads LFM3 1.7B and Qwen3 0.6B with the
+on the phone first. The README, `bench/index.html`, the PR template and a bot comment on each PR all point to `bench/qa.html`, which loads LFM3 1.7B, Qwen3 0.6B and Gemma 3 1B with the
 PR's code on whatever device opens it, then the deployed main build, and checks tokens and logits match.
 
 Each PR also runs `bench/kernel-check.html` on a real iPhone in BrowserStack (`tools/iphone-kernel-check.mjs`, the
@@ -46,7 +46,7 @@ int32/f32). Mount the model and the dump into the bench server:
 
     TILDE_MOUNTS="/models=/path/to/ggufs /ref=/path/to/dumps" npm run gpu-test -- "lfm3-check.html?gen=4"
 
-The page picks the model class from the GGUF's architecture (LFM3 or Qwen3). Make a dump with
+The page picks the model class from the GGUF's architecture (LFM3, Qwen3 or Gemma 3). Make a dump with
 `tools/llama-dump.cpp` (build line at its top): `llama-dump model.gguf "The capital of France is" out.bin 12`.
 
 SwiftShader is slow (~80 s per token for LFM3 1.7B on 2 cores, ~17 s for Qwen3 0.6B), so keep `gen` small.
