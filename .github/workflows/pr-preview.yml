@@ -54,6 +54,17 @@ jobs:
           umbrella-dir: pr-preview
           pages-base-url: kealjones.com/tilde
           action: auto
+      - name: Link the QA page from the PR
+        if: github.event.action != 'closed'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          BODY="<!-- tilde-qa -->
+          QA this PR on an iPhone: https://kealjones.com/tilde/pr-preview/pr-$PR/bench/qa.html (this build against main, both models must pass)"
+          ID=$(gh api "repos/${{ github.repository }}/issues/$PR/comments" --paginate --jq '.[] | select(.body | startswith("<!-- tilde-qa -->")) | .id' | head -1)
+          if [ -n "$ID" ]; then gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$ID" -f body="$BODY" >/dev/null
+          else gh api "repos/${{ github.repository }}/issues/$PR/comments" -f body="$BODY" >/dev/null; fi
 
   # bench/kernel-check.html on a real iPhone (BrowserStack), against this PR's preview. SwiftShader in CI passed a
   # kernel that gave all zeros on iPhones; only an Apple GPU catches that. Skipped when the secrets aren't set.
