@@ -34,14 +34,15 @@ frames does not buy memory.
    the Cache API ignores `#fragments` when matching, so fragment-keyed pieces would all collide.
 6. **GPU only.** No CPU fallback: a 1.7B model on a phone CPU takes minutes to answer "hi".
 7. **No build step.** Plain ES modules with JSDoc types, served as-is (GitHub Pages works). Model-specific code
-   lives in one file per architecture (LFM3, Qwen3), imported on demand by the GGUF's `general.architecture`. The
-   language models share `src/models/decoder.js` (loading, KV and conv state, submit sizing, the layer loop) and each
-   file lists the modules its layers run (`norm`, `attention`, `shortconv`, `swiglu`, `add`, `add_norm`) plus three
-   settings (q/k norm on or off, NeoX or Llama RoPE pairing, `rope_freqs` factors). A GQA model with 128-wide heads,
-   RMSNorm and SwiGLU is a table (Llama 3.2 3B and Mistral 7B are that shape; SmolLM2 and Llama 3.2 1B have
-   64-wide heads, so they aren't yet); 64- or 256-wide heads,
-   GELU, softcapping, a per-layer FFN width or anything else needs a new module or kernel first. Loading checks the
-   GGUF has every tensor and key the table needs before any weights download.
+   lives in one file per architecture (LFM3, Qwen3, Gemma 3), imported on demand by the GGUF's
+   `general.architecture`. The language models share `src/models/decoder.js` (loading, KV and conv state, submit
+   sizing, the layer loop) and each file lists the modules its layers run (`norm`, `attention`, `shortconv`,
+   `swiglu`, `geglu`, `add`, `add_norm`) plus settings (q/k norm on or off, NeoX or Llama RoPE pairing, `rope_freqs`
+   factors, the sliding-window pattern and RoPE base when the GGUF lacks them, embedding scale, chat format). A GQA
+   model with 128- or 256-wide heads, RMSNorm and SwiGLU or GeGLU is a table (Llama 3.2 3B and Mistral 7B are that
+   shape; SmolLM2 and Llama 3.2 1B have 64-wide heads, so they aren't yet). Other head widths, softcapping, a
+   per-layer FFN width or anything else needs a new module or kernel first. Loading checks the GGUF has every tensor
+   and key the table needs before any weights download.
 
 ## Model input
 

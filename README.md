@@ -162,6 +162,8 @@ HTTPS).
   and its own voice out.
 - [Qwen3 0.6B](https://huggingface.co/ggml-org/Qwen3-0.6B-GGUF) (and other dense Qwen3 sizes with 128-wide heads):
   text, from a Q4_0 GGUF. 631 MB on the GPU at a 4K context; same top 5 as llama.cpp and 8/8 identical greedy tokens.
+- [Gemma 3 1B](https://huggingface.co/unsloth/gemma-3-1b-it-GGUF) (Google): text, from a Q4_0 GGUF (0.72 GB). New:
+  not yet compared with llama.cpp or run on a phone; [`bench/qa.html`](bench/qa.html) is the first check.
 - [Kokoro-82M](https://huggingface.co/ggml-org/Kokoro-82M-GGUF) (hexgrad): text to speech, 54 voices, from its two
   official GGUFs, ~330 MB on the GPU. It takes phonemes, not text: turning text into phonemes (the G2P, misaki in
   Kokoro's own code) isn't ported yet, so bring your own (espeak-ng's en-us works). One call takes up to 510
@@ -180,8 +182,8 @@ models share one runtime (`src/models/decoder.js`); their files only list what e
   llama.cpp's logits for the same tokens.
 - Real iPhones, driven remotely through [phone-relay](https://github.com/KealJones/phone-relay), for load, memory and
   speed runs. The pages are in [`bench/`](bench/).
-- [`bench/qa.html`](bench/qa.html): loads LFM3 1.7B and Qwen3 0.6B on whatever device opens it and checks the
-  output. On a PR preview it also runs main and checks both builds give the same tokens and logits.
+- [`bench/qa.html`](bench/qa.html): loads LFM3 1.7B, Qwen3 0.6B and Gemma 3 1B on whatever device opens it and checks
+  the output. On a PR preview it also runs main and checks both builds give the same tokens and logits.
 
 ## Used by
 
@@ -196,4 +198,4 @@ only if it measures well. The [design doc](docs/design.md) has the full reasonin
 
 ## License
 
-MIT for the code. Model weights have their own licenses (LFM3: LFM Open License v1.0; Qwen3 and Kokoro: Apache 2.0).
+MIT for the code. Model weights have their own licenses (LFM3: LFM Open License v1.0; Qwen3 and Kokoro: Apache 2.0; Gemma: Gemma Terms of Use).

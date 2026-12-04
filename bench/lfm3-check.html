@@ -1,12 +1,15 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>Tilde vs llama.cpp (LFM3, Qwen3)</title>
+<title>Tilde vs llama.cpp (LFM3, Qwen3, Gemma 3)</title>
 <pre id="log"></pre>
 <script type="module">
 import { openGpu } from '../src/gpu.js';
 import { httpSource, readGGUF } from '../src/gguf.js';
 // Any architecture Tilde runs; the model class comes from the GGUF's general.architecture.
-const CLASSES = { lfm3: () => import('../src/models/lfm3.js').then((m) => m.LFM3), qwen3: () => import('../src/models/qwen3.js').then((m) => m.Qwen3) };
+const CLASSES = {
+  lfm3: () => import('../src/models/lfm3.js').then((m) => m.LFM3), qwen3: () => import('../src/models/qwen3.js').then((m) => m.Qwen3),
+  gemma3: () => import('../src/models/gemma3.js').then((m) => m.Gemma3),
+};
 
 const qs = new URLSearchParams(location.search);
 const model = qs.get('model') || '/models/LFM3-1.7B-QAD-Q4_0.gguf';

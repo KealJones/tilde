@@ -1,7 +1,8 @@
 // What every decoder language model in Tilde shares: streaming the weights, KV and conv state per sequence,
 // snapshots, submits sized by measurement, the embedding, the head, and the layer loop. A model file says what each
 // layer runs, as a list of modules (see `Decoder.layer`), plus a few settings (q/k norm, RoPE pairing, RoPE
-// factors). That covers GQA models with 128-wide heads, RMSNorm and SwiGLU; anything else needs a new module here.
+// factors, embedding scale, sliding-window pattern, chat format). That covers GQA models with 128- or 256-wide
+// heads, RMSNorm and SwiGLU or GeGLU; anything else needs a new module here.
 
 import { readGGUF, archKey } from '../gguf.js';
 import { streamTensors } from '../loader.js';
@@ -24,6 +25,7 @@ const ew = (n) => [Math.min(Math.ceil(n / 256), 65535), Math.ceil(n / 256 / 6553
  *   blk.N.attn_gate exists
  * - `shortconv`: y = short conv of h (in_proj → B, C, X; C ⊙ conv(B ⊙ X); out_proj)
  * - `swiglu`: y = ffn_down(silu(ffn_gate h) ⊙ ffn_up h)
+ * - `geglu`: y = ffn_down(gelu(ffn_gate h) ⊙ ffn_up h), tanh approximation (Gemma)
  * - `add`: x += y (pre-norm residual)
  * - `add_norm t`: x += rmsnorm(y) with blk.N.t.weight (sandwich post-norm)
  */
@@ -35,8 +37,10 @@ const MODULES = {
   attention: (_, C) => wts('attn_q', 'attn_k', 'attn_v', 'attn_output', ...(C.qkNorm ? ['attn_q_norm', 'attn_k_norm'] : [])),
   shortconv: () => wts('shortconv.in_proj', 'shortconv.conv', 'shortconv.out_proj'),
   swiglu: () => wts('ffn_gate', 'ffn_up', 'ffn_down'),
+  geglu: () => wts('ffn_gate', 'ffn_up', 'ffn_down'),
 };
-const ROPE = { neox: K.rope, normal: K.ropeNormal };
+const ROPE = { neox: K.ropeFor, normal: K.ropeNormalFor };
+const HEAD_DIMS = [128, 256]; // the widths bench/kernel-check.html checks
 
 export class Decoder {
   static seqs = 0;
@@ -59,6 +63,12 @@ export class Decoder {
   static ropeFreqs = false;
   /** RoPE base of sliding-window layers when the GGUF has no rope.freq_base_swa (unset: such a file is an error). */
   static swaRopeBase = undefined;
+  /** Which layers use the sliding window, (i) => boolean, when the GGUF has no attention.sliding_window_pattern. */
+  static swaPattern = null;
+  /** Token embeddings are multiplied by √embedding_length before the first layer (Gemma); media embeddings are not. */
+  static embedScale = false;
+  /** Chat format Tilde.formatChat writes: 'chatml' (<|im_start|>role …) or 'gemma' (<start_of_turn>user …). */
+  static chat = 'chatml';
 
   /**
    * Streams a GGUF of this architecture into GPU memory.
@@ -104,11 +114,16 @@ export class Decoder {
     const kvAt = (i) => (Array.isArray(kv) ? kv[i] : kv);
     this.nKV = Array.isArray(kv) ? Math.max(...kv) : kv;
     const hd = archKey(g, 'attention.key_length') ?? this.nEmbd / this.nHead;
-    if (hd !== 128) throw new Error(`Tilde's attention kernels need 128-wide heads; this model has ${hd}`);
+    if (!HEAD_DIMS.includes(hd)) throw new Error(`Tilde's attention kernels take ${HEAD_DIMS.join(' or ')}-wide heads; this model has ${hd}`);
+    if ((archKey(g, 'attention.value_length') ?? hd) !== hd) throw new Error('keys and values must be the same width');
     if (this.nHead % this.nKV) throw new Error('query heads must be a multiple of KV heads');
-    this.qDim = this.nHead * 128;
-    this.kvDim = this.nKV * 128;
-    this.layers = Array.from({ length: this.nLayer }, (_, i) => ({ i, attn: kvAt(i) > 0, swa: !!swa?.[i] }));
+    /** Head width. */
+    this.hd = hd;
+    this.qDim = this.nHead * hd;
+    this.kvDim = this.nKV * hd;
+    // The file's pattern wins: one flag per layer (LFM3), or n meaning every nth layer is global (llama.cpp's set_swa_pattern).
+    const swaAt = (i) => (Array.isArray(swa) ? !!swa[i] : swa > 0 ? i % swa < swa - 1 : !!C.swaPattern?.(i));
+    this.layers = Array.from({ length: this.nLayer }, (_, i) => ({ i, attn: kvAt(i) > 0, swa: swaAt(i) }));
     if (this.layers.some((L) => L.swa)) {
       this.window = need('attention.sliding_window');
       this.ropeBaseSWA = archKey(g, 'rope.freq_base_swa') ?? C.swaRopeBase;
@@ -123,9 +138,13 @@ export class Decoder {
     this.#checkTensors();
     const H = this.nHead, KV = this.nKV;
     const attn = (gated) => ({
-      kvWrite: K.kvWriteFor(KV), scores: K.attnScoresFor(H, KV), out: K.attnOutFor(H, KV, gated), flash: K.attnFlashFor(H, KV, gated),
+      kvWrite: K.kvWriteFor(KV, hd), scores: K.attnScoresFor(H, KV, hd), out: K.attnOutFor(H, KV, gated, hd), flash: K.attnFlashFor(H, KV, gated, hd),
     });
-    this.K = { gated: attn(true), plain: attn(false) };
+    this.K = { gated: attn(true), plain: attn(false), rope: ROPE[C.rope](hd) };
+    // The fused prompt attention needs flashBytes(hd) of workgroup memory (25 KB at 256: Apple GPUs give 32 KB, WebGPU
+    // only promises 16 KB). Without room, prompt chunks take the scores → softmax → out path like decode does.
+    const wgMem = gpu.device.limits?.maxComputeWorkgroupStorageSize ?? 16384;
+    this.flashFrom = K.flashBytes(hd) <= wgMem ? FLASH_FROM : Infinity;
     this.tokenizer = {
       tokens: g.kv['tokenizer.ggml.tokens'], merges: g.kv['tokenizer.ggml.merges'],
       bos: g.kv['tokenizer.ggml.bos_token_id'], eos: g.kv['tokenizer.ggml.eos_token_id'],
@@ -169,10 +188,10 @@ export class Decoder {
       q: f(T * this.qDim), k: f(T * this.kvDim), v: f(T * this.kvDim),
       ...(this.constructor.qkNorm && { qn: f(T * this.qDim), kn: f(T * this.kvDim) }),
       ...(gated && { gate: f(T * this.nHead) }),
-      g: f(T * F), u: f(T * F), S: f(Math.min(T, FLASH_FROM - 1) * this.nHead * this.ctx), headIn: f(E), logits: f(this.vocab),
-      tok: gpu.buffer(T * 4, 'activations'), ones: f(64),
+      g: f(T * F), u: f(T * F), S: f(Math.min(T, this.flashFrom - 1) * this.nHead * this.ctx), headIn: f(E), logits: f(this.vocab),
+      tok: gpu.buffer(T * 4, 'activations'), ones: f(this.hd / 2),
     };
-    gpu.device.queue.writeBuffer(this.a.ones, 0, new Float32Array(64).fill(1));
+    gpu.device.queue.writeBuffer(this.a.ones, 0, new Float32Array(this.hd / 2).fill(1));
     this.cache = this.#allocCache(this.ctx);
     this.seq = 0;
   }
@@ -321,7 +340,9 @@ export class Decoder {
       gpu.device.queue.writeBuffer(a.tok, 0, new Uint32Array(tokens));
       const emb = this.w['token_embd.weight'];
       if (emb.type === 'Q6_K') gpu.dispatch(enc, K.embedQ6_K, [this.#u(E, T, 0, 0), emb.buf, a.tok, a.x], T);
+      else if (emb.type === 'Q8_0') gpu.dispatch(enc, K.gatherQ8_0, [this.#u(E, emb.dOff, T, 0), emb.buf, a.tok, a.x], T);
       else gpu.dispatch(enc, K.embedQ4_0, [this.#u(E, emb.dOff, 0, 0), emb.buf, a.tok, a.x], T);
+      if (this.constructor.embedScale) gpu.dispatch(enc, K.scale, [this.#uf([T * E, Math.sqrt(E), 0, 0], [1]), a.x], ew(T * E));
     } else {
       enc.copyBufferToBuffer(embeds.buf, embeds.row0 * E * 4, a.x, 0, T * E * 4);
     }
@@ -346,7 +367,9 @@ export class Decoder {
     // Separate head, or the embedding tied as the head.
     const headName = this.w['output.weight'] ? 'output.weight' : 'token_embd.weight';
     const head = this.w[headName];
-    if (head.type === 'Q6_K') gpu.dispatch(enc, K.matmulQ6_K, [this.#u(head.rows, E, 0, 0), head.buf, a.headIn, a.logits], [Math.min(head.rows, 32768), Math.ceil(head.rows / 32768)]);
+    const hg = [Math.min(head.rows, 32768), Math.ceil(head.rows / 32768)];
+    if (head.type === 'Q6_K') gpu.dispatch(enc, K.matmulQ6_K, [this.#u(head.rows, E, 0, 0), head.buf, a.headIn, a.logits], hg);
+    else if (head.type === 'Q8_0') gpu.dispatch(enc, (MM.q8 ||= K.matmulQ8_0(1)), [this.#u(head.rows, E, 1, head.dOff, 0, 0, 0, 0), head.buf, a.headIn, a.logits, a.ones], hg);
     else this.#matmul(enc, headName, a.headIn, a.logits, 1);
     const ms = await this.#submit(enc);
     gpu.beginPlan(null);
@@ -370,7 +393,7 @@ export class Decoder {
       else if (op === 'add') this.gpu.dispatch(enc, K.addInto, [this.#u(T * E, 0, 0, 0), a.y, a.x], ew(T * E));
       else if (op === 'attention') this.#attention(enc, i, T, pos0);
       else if (op === 'shortconv') this.#shortconv(enc, i, T);
-      else this.#swiglu(enc, i, T);
+      else this.#ffn(enc, i, T, op === 'geglu' ? K.geglu : K.swiglu);
     }
   }
 
@@ -392,18 +415,18 @@ export class Decoder {
     const C = this.constructor;
     let q = a.q, kk = a.k;
     if (C.qkNorm) {
-      this.#norm(enc, a.q, this.w[p + 'attn_q_norm.weight'].buf, a.qn, T * H, 128);
-      this.#norm(enc, a.k, this.w[p + 'attn_k_norm.weight'].buf, a.kn, T * KV, 128);
+      this.#norm(enc, a.q, this.w[p + 'attn_q_norm.weight'].buf, a.qn, T * H, this.hd);
+      this.#norm(enc, a.k, this.w[p + 'attn_k_norm.weight'].buf, a.kn, T * KV, this.hd);
       q = a.qn; kk = a.kn;
     }
     const base = L.swa ? this.ropeBaseSWA : this.ropeBase;
     const factors = !L.swa && C.ropeFreqs ? this.w['rope_freqs.weight'].buf : a.ones;
-    gpu.dispatch(enc, ROPE[C.rope], [this.#uf([H, pos0, base, 0], [2]), q, factors], T * H);
-    gpu.dispatch(enc, ROPE[C.rope], [this.#uf([KV, pos0, base, 0], [2]), kk, factors], T * KV);
+    gpu.dispatch(enc, this.K.rope, [this.#uf([H, pos0, base, 0], [2]), q, factors], T * H);
+    gpu.dispatch(enc, this.K.rope, [this.#uf([KV, pos0, base, 0], [2]), kk, factors], T * KV);
     gpu.dispatch(enc, k.kvWrite, [this.#u(pos0, c.slots, 0, 0), kk, a.v, c.k, c.v], T);
     const Lk = Math.min(pos0 + T, c.slots);
     const win = L.swa ? this.window : 0xffffffff;
-    if (T >= FLASH_FROM) {
+    if (T >= this.flashFrom) {
       gpu.dispatch(enc, k.flash, [this.#u(pos0, T, c.slots, Lk, win, 0, 0, 0), q, c.k, c.v, ...gate, a.att], [Math.ceil(T / (16 / (H / KV))), KV]);
     } else {
       gpu.dispatch(enc, k.scores, [this.#u(pos0, T, c.slots, Lk, win, this.ctx, 0, 0), q, c.k, a.S], [Math.ceil(Lk / 64), T * H]);
@@ -413,11 +436,11 @@ export class Decoder {
     this.#matmul(enc, p + 'attn_output.weight', a.att, a.y, T);
   }
 
-  #swiglu(enc, i, T) {
+  #ffn(enc, i, T, act) {
     const a = this.a, p = `blk.${i}.`, n = T * this.nFF;
     this.#matmul(enc, p + 'ffn_gate.weight', a.h, a.g, T);
     this.#matmul(enc, p + 'ffn_up.weight', a.h, a.u, T);
-    this.gpu.dispatch(enc, K.swiglu, [this.#u(n, 0, 0, 0), a.g, a.u], ew(n));
+    this.gpu.dispatch(enc, act, [this.#u(n, 0, 0, 0), a.g, a.u], ew(n));
     this.#matmul(enc, p + 'ffn_down.weight', a.g, a.y, T);
   }
 

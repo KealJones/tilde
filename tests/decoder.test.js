@@ -127,3 +127,84 @@ test('RoPE inputs are never filled in silently', async () => {
   const q = fakeGGUF('qwen3', { E: 1024, n: 1, H: 16, kv: 8 }); delete q.kv['qwen3.rope.freq_base'];
   await assert.rejects(Qwen3.load(mockGpu(), src, { gguf: q }), /qwen3\.rope\.freq_base/);
 });
+
+// Gemma 3 1B's shape, cut to 12 layers: 256-wide heads (4 query, 1 KV), hidden 1152, tied Q8_0 embedding, no
+// sliding-window pattern in the file (llama.cpp hard-codes it), SentencePiece vocabulary.
+function fakeGemma({ n = 12, rope } = {}) {
+  const tensors = [], size = { Q4_0: (c) => (c / 32) * 18, Q8_0: (c) => (c / 32) * 34, Q4_K: (c) => (c / 256) * 144, F32: (c) => c * 4 };
+  let offset = 0;
+  const t = (name, dims, typeName) => {
+    const count = dims.reduce((a, b) => a * b), nbytes = size[typeName](count);
+    tensors.push({ name, dims, count, typeName, offset, nbytes });
+    offset += nbytes;
+  };
+  const E = 1152, F = 6912, V = 512, H = 4, D = 256;
+  t('token_embd.weight', [E, V], 'Q8_0'); t('output_norm.weight', [E], 'F32');
+  for (let i = 0; i < n; i++) {
+    const p = `blk.${i}.`;
+    for (const w of ['attn_norm', 'post_attention_norm', 'ffn_norm', 'post_ffw_norm']) t(p + w + '.weight', [E], 'F32');
+    t(p + 'attn_q.weight', [E, H * D], 'Q4_0'); t(p + 'attn_k.weight', [E, D], 'Q4_0'); t(p + 'attn_v.weight', [E, D], 'Q4_0');
+    t(p + 'attn_output.weight', [H * D, E], 'Q4_0'); t(p + 'attn_q_norm.weight', [D], 'F32'); t(p + 'attn_k_norm.weight', [D], 'F32');
+    t(p + 'ffn_gate.weight', [E, F], 'Q4_0'); t(p + 'ffn_up.weight', [E, F], 'Q4_0'); t(p + 'ffn_down.weight', [F, E], 'Q4_0');
+  }
+  const tokens = ['<pad>', '<eos>', '<bos>', '<start_of_turn>', '<end_of_turn>', ...Array.from({ length: V - 5 }, (_, i) => `t${i}`)];
+  const kv = {
+    'general.architecture': 'gemma3', 'gemma3.block_count': n, 'gemma3.embedding_length': E, 'gemma3.feed_forward_length': F,
+    'gemma3.attention.layer_norm_rms_epsilon': 1e-6, 'gemma3.rope.freq_base': 1e6, 'gemma3.attention.head_count': H,
+    'gemma3.attention.head_count_kv': 1, 'gemma3.attention.key_length': D, 'gemma3.attention.value_length': D,
+    'gemma3.attention.sliding_window': 512, ...(rope && { 'gemma3.rope.scaling.factor': rope }),
+    'tokenizer.ggml.model': 'llama', 'tokenizer.ggml.tokens': tokens, 'tokenizer.ggml.scores': tokens.map(() => 0),
+    'tokenizer.ggml.token_type': tokens.map((_, i) => (i < 5 ? 3 : 1)), 'tokenizer.ggml.bos_token_id': 2, 'tokenizer.ggml.eos_token_id': 1,
+    'tokenizer.ggml.add_space_prefix': false,
+  };
+  return { kv, tensors };
+}
+
+test('Gemma 3: 256-wide heads, GeGLU, scaled Q8_0 embedding and head, five sliding-window layers per global one', async () => {
+  const { Gemma3 } = await import('../src/models/gemma3.js');
+  const gpu = mockGpu();
+  gpu.device.limits = { maxComputeWorkgroupStorageSize: 32768 }; // Apple GPUs; the 256-wide fused attention needs 25 KB
+  const m = await Gemma3.load(gpu, src, { ctx: 1024, chunk: 64, gguf: fakeGemma() });
+  assert.deepEqual(m.layers.map((L) => (L.swa ? 's' : 'G')).join(''), 'sssssGsssssG');
+  assert.equal(m.ropeBaseSWA, 10000);
+  assert.equal(m.qDim, 1024);
+  await m.forward(Array.from({ length: 40 }, (_, i) => i)); // fused prompt attention
+  await m.forward([7]); // decode: scores → softmax → out
+  assert.equal(count(gpu, K.attnFlashFor(4, 1, false, 256)), 12);
+  assert.equal(count(gpu, K.attnOutFor(4, 1, false, 256)), 12);
+  assert.equal(count(gpu, K.ropeFor(256)), 48);
+  assert.equal(count(gpu, K.geglu), 24);
+  assert.equal(count(gpu, K.swiglu), 0);
+  assert.equal(count(gpu, K.gatherQ8_0), 2);
+  assert.equal(count(gpu, K.scale), 2);
+  assert.equal(count(gpu, K.matmulQ8_0(1)), 2); // the tied head
+  await assert.rejects(m.forwardEmbeds(), /text only/);
+});
+
+test('Gemma 3 without 25 KB of workgroup memory reads prompts without the fused attention', async () => {
+  const { Gemma3 } = await import('../src/models/gemma3.js');
+  const gpu = mockGpu();
+  gpu.device.limits = { maxComputeWorkgroupStorageSize: 16384 };
+  const m = await Gemma3.load(gpu, src, { ctx: 256, chunk: 64, gguf: fakeGemma({ n: 6 }) });
+  await m.forward(Array.from({ length: 64 }, (_, i) => i));
+  assert.equal(count(gpu, K.attnFlashFor(4, 1, false, 256)), 0);
+  assert.equal(count(gpu, K.attnOutFor(4, 1, false, 256)), 6);
+  assert.equal(m.a.S.size, 64 * 4 * 256 * 4); // scores for every token of a chunk
+});
+
+test('Gemma 3 refuses what it would get wrong: RoPE scaling (4B and up), other weight types', async () => {
+  const { Gemma3 } = await import('../src/models/gemma3.js');
+  await assert.rejects(Gemma3.load(mockGpu(), src, { gguf: fakeGemma({ n: 1, rope: 8 }) }), /scales RoPE by 8/);
+  const g = fakeGemma({ n: 1 }); g.tensors.find((t) => t.name === 'blk.0.ffn_up.weight').typeName = 'Q4_K';
+  await assert.rejects(Gemma3.load(mockGpu(), src, { gguf: g }), /Q4_0 for blk\.0\.ffn_up\.weight; this file has Q4_K/);
+});
+
+test('Gemma chat format: system folded into the first user turn, assistant as model', async () => {
+  const { Gemma3 } = await import('../src/models/gemma3.js');
+  const { Tilde } = await import('../src/index.js');
+  const m = await Gemma3.load(mockGpu(), src, { ctx: 64, chunk: 8, gguf: fakeGemma({ n: 1 }) });
+  const t = new Tilde(mockGpu(), m);
+  assert.equal(t.formatChat([{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'Hi ' }, { role: 'assistant', content: 'Hello!' }, { role: 'user', content: 'Bye' }]),
+    '<bos><start_of_turn>user\nBe brief.\n\nHi<end_of_turn>\n<start_of_turn>model\nHello!<end_of_turn>\n<start_of_turn>user\nBye<end_of_turn>\n<start_of_turn>model\n');
+  assert.throws(() => t.formatChat([{ role: 'user', content: [{ type: 'image', image: {} }] }]), /text only/);
+});
