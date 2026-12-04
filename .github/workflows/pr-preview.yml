@@ -30,7 +30,22 @@ jobs:
         if: github.event.action != 'closed'
         run: |
           mkdir _site && git archive HEAD | tar -x -C _site && rm -rf _site/.github
-          echo "${{ github.event.pull_request.head.sha }}" > _site/version.txt
+          SHA="${{ github.event.pull_request.head.sha }}"; PR="${{ github.event.pull_request.number }}"
+          echo "$SHA" > _site/version.txt
+          # The preview's front page (the main site has none): links to the pages worth trying on a phone.
+          cat > _site/index.html <<EOF
+          <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Tilde PR #$PR</title>
+          <style>:root{color-scheme:light dark;font-family:-apple-system,system-ui,sans-serif}body{max-width:640px;margin:0 auto;padding:16px}li{margin:10px 0;font-size:18px}</style>
+          <h1>Tilde PR #$PR</h1>
+          <p>Preview of ${SHA::7}.</p>
+          <ul>
+          <li><a href="bench/qa.html">QA</a>: runs LFM3 1.7B and Qwen3 0.6B on this device, this build against main</li>
+          <li><a href="demo/">Demo</a></li>
+          <li><a href="bench/kernel-check.html">Kernel check</a></li>
+          <li><a href="https://github.com/${{ github.repository }}/pull/$PR">The PR</a></li>
+          </ul>
+          EOF
       - name: Publish or remove the preview
         uses: rossjrw/pr-preview-action@v1
         with:
