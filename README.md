@@ -81,15 +81,16 @@ diagrams, is in [docs/versus.md](docs/versus.md).
 | Runtime | 256-token prompt | 1,024 | 3,072 |
 |---|---|---|---|
 | **Tilde**, 256-token chunks (Nov 19) | ✅ 155.4 / 12.3 | ✅ 156.3 / 12.0 | ✅ 141 / 10.7 |
-| **WebLLM** (our MLC build) + Squiggle's pacing (Nov 19) | ✅ 99 / 12.5 | ✅ 95.7 / 11.8 | ✅ 80.4 / 10.2 |
-| **WebLLM** (our MLC build), stock (Nov 19) | ✅ 102.5 / 12.7 | 💀 killed while loading | – |
+| **WebLLM** running a [custom LFM3 MLC build](https://huggingface.co/kealjones/LFM3-1.7B-QAD-q4f16_1-MLC), plus [Squiggle](https://github.com/KealJones/squiggle)'s GPU pacing fix (Nov 19) | ✅ 99 / 12.5 | ✅ 95.7 / 11.8 | ✅ 80.4 / 10.2 |
+| **WebLLM** running the same custom build, no fix (Nov 19) | ✅ 102.5 / 12.7 | 💀 killed while loading | – |
 | **wllama 3.13** WebGPU | 💀 killed while loading | – | – |
 | **wllama 3.13** CPU | ✅ 1.8 / 1.4 | ✅ 1.6 / 1.6 (10.8 min to first token) | ⏱ timed out at 25 min |
 | **transformers.js 4.4** | 💀 killed while loading | – | – |
 | **LiteRT-LM 0.19** | 💀 killed while loading | – | – |
 
-Since its Nov 19 kernel rewrite, Tilde reads LFM3 prompts 1.6–1.75× faster than WebLLM with Squiggle's pacing (the
-WebLLM setup that survives long prompts), reaches the first token sooner (21.8 s against 38.2 s at 3,072 tokens) and
+WebLLM had no LFM3 build of its own, and the custom build only survives long prompts with Squiggle's pacing fix (the
+iPhone GPU watchdog problem Tilde was built around). Since its Nov 19 kernel rewrite, Tilde reads LFM3 prompts
+1.6–1.75× faster than that patched setup, reaches the first token sooner (21.8 s against 38.2 s at 3,072 tokens) and
 writes about as fast. WebLLM loads faster and in ~50 MB less memory. On Nov 18, before the rewrite, Tilde read at 35–50
 tok/s and paced WebLLM was the faster one. ([All of Tilde's Nov 19 runs](docs/runs/2026-11-19-iphone16-lfm3-kernels.md).)
 
