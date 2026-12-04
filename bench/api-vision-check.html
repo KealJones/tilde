@@ -5,15 +5,16 @@
 <script type="module">
 // Omni through the public API: chat() with an image part, greedy, compared with llama.cpp's first tokens.
 import { Tilde } from '../src/index.js';
+import { weights } from './weights.js';
 const qs = new URLSearchParams(location.search);
 const log = (...a) => { const s = a.join(' '); document.getElementById('log').textContent += s + '\n'; console.log(s); };
 const abs = (p) => new URL(p, location.href).href;
 try {
-  const llm = await Tilde.load(abs(qs.get('model') || '/models/LFM3-Omni-2B-Q4_0.gguf'), {
-    mmproj: abs(qs.get('mmproj') || '/models/mmproj-LFM3-Omni-2B-Q8_0.gguf'), cache: false, ctx: 256, chunk: 64,
+  const llm = await Tilde.load(qs.get('model') ? abs(qs.get('model')) : await weights('LFM3-Omni-2B-Q4_0.gguf'), {
+    mmproj: qs.get('mmproj') ? abs(qs.get('mmproj')) : await weights('mmproj-LFM3-Omni-2B-Q8_0.gguf'), cache: false, ctx: 256, chunk: 64,
   });
   log('loaded', JSON.stringify(llm.stats()));
-  const bmp = await createImageBitmap(await (await fetch(qs.get('image') || '/ref/test256.png')).blob());
+  const bmp = await createImageBitmap(await (await fetch(qs.get('image') || 'fixtures/test256.png')).blob());
   const c = new OffscreenCanvas(bmp.width, bmp.height); const cx = c.getContext('2d'); cx.drawImage(bmp, 0, 0);
   const image = cx.getImageData(0, 0, bmp.width, bmp.height);
   const ids = [];

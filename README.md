@@ -2,7 +2,7 @@
 
 <p align="center">A WebGPU engine that runs small AI models in a browser tab, built to survive iPhone Safari.</p>
 
-<p align="center"><a href="#quick-start">Quick start</a> · <a href="docs/design.md">Design doc</a> · <a href="bench/">Benchmarks and checks</a></p>
+<p align="center"><a href="#quick-start">Quick start</a> · <a href="docs/design.md">Design doc</a> · <a href="bench/qa.html">QA</a> · <a href="bench/">Benchmarks and checks</a></p>
 
 A phone's browser tab is a hostile place for a 1 GB model. iOS gives the whole tab about **1.9 GB**, shared by
 JavaScript, WebAssembly and every GPU buffer, and kills it (Jetsam) the moment it goes over
@@ -169,7 +169,9 @@ HTTPS).
   and `ClipPlayer` plays the clips back to back.
 
 Model code lives in one file per architecture (`src/models/`), picked from the GGUF's `general.architecture` and
-imported only when a model of that kind loads, so adding another costs pages that don't use it nothing.
+imported only when a model of that kind loads, so adding another costs pages that don't use it nothing. The language
+models share one runtime (`src/models/decoder.js`); their files only list what each layer runs, e.g. Qwen3's
+`norm attn_norm, attention, add, norm ffn_norm, swiglu, add`.
 
 ## How it's checked
 
@@ -178,6 +180,8 @@ imported only when a model of that kind loads, so adding another costs pages tha
   llama.cpp's logits for the same tokens.
 - Real iPhones, driven remotely through [phone-relay](https://github.com/KealJones/phone-relay), for load, memory and
   speed runs. The pages are in [`bench/`](bench/).
+- [`bench/qa.html`](bench/qa.html): loads LFM3 1.7B and Qwen3 0.6B on whatever device opens it and checks the
+  output. On a PR preview it also runs main and checks both builds give the same tokens and logits.
 
 ## Used by
 

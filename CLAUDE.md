@@ -10,7 +10,10 @@ GPU; ~3 s per GPU command buffer). Read docs/design.md first; it is the contract
 - Every GPU buffer goes through the engine's allocator so memory is counted.
 - GPU only. No CPU fallback path.
 - Kernels must not need `shader-f16`: store halves in u32 and use `unpack2x16float`.
-- Model-specific code lives in one file per architecture (src/models/<arch>.js).
+- Model-specific code lives in one file per architecture (src/models/<arch>.js). Language models extend `Decoder`
+  (src/models/decoder.js) and only list each layer's modules and settings; a new layer kind goes in decoder.js as
+  a module. `tests/decoder-trace.test.js` checks LFM3 and Qwen3 still make exactly the GPU calls recorded from main
+  (tests/fixtures/decoder-trace.json.gz); re-record it only for an intended change (command in the test).
 - Every kernel change is checked against the CPU reference (src/quant.js, src/ref/) and, for whole-model changes,
   against llama.cpp logits for the same tokens.
 
@@ -27,7 +30,8 @@ Push straight to main. Commits are authored as Keal Jones with Claude as co-auth
 GitHub Pages serves the `gh-pages` branch: `.github/workflows/deploy.yml` copies main there on every push (after
 `npm test`), and `pr-preview.yml` puts each PR at `https://kealjones.com/tilde/pr-preview/pr-<n>/` (also reachable
 through the phone relay at `/tilde/pr-preview/pr-<n>/…`). Bigger or riskier changes go in a PR so they can be tried
-on the phone first.
+on the phone first. The README, `bench/index.html`, the PR template and a bot comment on each PR all point to `bench/qa.html`, which loads LFM3 1.7B and Qwen3 0.6B with the
+PR's code on whatever device opens it, then the deployed main build, and checks tokens and logits match.
 
 Each PR also runs `bench/kernel-check.html` on a real iPhone in BrowserStack (`tools/iphone-kernel-check.mjs`, the
 `iphone-kernel-check` job in pr-preview.yml; needs the `BROWSERSTACK_USERNAME` / `BROWSERSTACK_ACCESS_KEY` secrets,
