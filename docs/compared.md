@@ -13,8 +13,8 @@ the same text, greedy, 64 tokens written, 4K context, one warm-up request each. 
 | Runtime | 256-token prompt | 1,024 | 3,072 |
 |---|---|---|---|
 | **Tilde** | ✅ read 50, write 12.0, first token 5.1 s | ✅ read 34.9, write 6.9, first token 29.4 s | ✅ read 40.8, write 8.6, first token 75.3 s |
-| **WebLLM 0.2.87** (our QAD MLC build), stock | ✅ read 84.4, write 12.3, first token 3.0 s | 💀 tab killed while loading | skipped |
-| **WebLLM + Squiggle's pacing** | ✅ read 75.5, write 12.1, first token 3.4 s | ✅ read 66.7, write 8.4, first token 15.4 s | 💀 tab killed while loading |
+| **WebLLM 0.2.87** running a [custom LFM3 MLC build](https://huggingface.co/kealjones/LFM3-1.7B-QAD-q4f16_1-MLC), no fix | ✅ read 84.4, write 12.3, first token 3.0 s | 💀 tab killed while loading | skipped |
+| **WebLLM**, same custom build + [Squiggle](https://github.com/KealJones/squiggle)'s GPU pacing fix | ✅ read 75.5, write 12.1, first token 3.4 s | ✅ read 66.7, write 8.4, first token 15.4 s | 💀 tab killed while loading |
 | **wllama 3.13 WebGPU** (Safari build) | 💀 tab killed while loading | skipped | skipped |
 | **wllama 3.13 CPU** (Safari build, 1 thread) | ✅ read 1.8, write 1.4, first token 2.4 min | ✅ read 1.6, write 1.6, first token 10.8 min | ⏱ no answer in 25 min |
 | **transformers.js 4.4** (onnx-community q4f16) | 💀 tab killed while loading the model, twice | skipped | skipped |
