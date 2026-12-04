@@ -5,6 +5,7 @@ import { Decoder } from './decoder.js';
 
 export class LFM3 extends Decoder {
   static arch = 'lfm3';
+  static ropeFreqs = true;
   // x += post_norm(mixer(norm(x))), then x += post_ffw_norm(ffn(ffn_norm(x))). The mixer is attention on layers
   // the GGUF gives KV heads, short conv on the rest; the attention output gate comes from attn_gate.
   static layer = (L) => [

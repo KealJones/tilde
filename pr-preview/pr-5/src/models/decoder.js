@@ -1,6 +1,7 @@
 // What every decoder language model in Tilde shares: streaming the weights, KV and conv state per sequence,
-// snapshots, submits sized by measurement, the embedding, the head, and the layer loop. A model file only says
-// what each layer runs, as a list of modules (see `Decoder.layer`), so a new GQA model is mostly that list.
+// snapshots, submits sized by measurement, the embedding, the head, and the layer loop. A model file says what each
+// layer runs, as a list of modules (see `Decoder.layer`), plus a few settings (q/k norm, RoPE pairing, RoPE
+// factors). That covers GQA models with 128-wide heads, RMSNorm and SwiGLU; anything else needs a new module here.
 
 import { readGGUF, archKey } from '../gguf.js';
 import { streamTensors } from '../loader.js';
@@ -15,17 +16,27 @@ const MM = {}; // matmul source by tokens-per-pass
 const ew = (n) => [Math.min(Math.ceil(n / 256), 65535), Math.ceil(n / 256 / 65535)];
 
 /**
- * The modules a layer can list, as 'name' or 'name tensor'. They work on three activations: x (the residual
- * stream), h (normed input for the next module) and y (a module's output).
+ * The modules a layer can list, as 'name' or 'name tensor', and the tensors each needs from blk.N. They work on
+ * three activations: x (the residual stream), h (normed input for the next module) and y (a module's output).
  * - `norm t`: h = rmsnorm(x) with blk.N.t.weight
- * - `attention`: y = GQA attention of h: per-head RMSNorm on q and k, NeoX RoPE (rope_freqs factors on global
- *   layers), sliding window on the layers the GGUF marks, output gate when blk.N.attn_gate exists
+ * - `attention`: y = GQA attention of h: per-head RMSNorm on q and k (`qkNorm`), RoPE (`rope`, with rope_freqs
+ *   factors on global layers when `ropeFreqs`), sliding window on the layers the GGUF marks, output gate when
+ *   blk.N.attn_gate exists
  * - `shortconv`: y = short conv of h (in_proj → B, C, X; C ⊙ conv(B ⊙ X); out_proj)
  * - `swiglu`: y = ffn_down(silu(ffn_gate h) ⊙ ffn_up h)
  * - `add`: x += y (pre-norm residual)
  * - `add_norm t`: x += rmsnorm(y) with blk.N.t.weight (sandwich post-norm)
  */
-const MODULES = new Set(['norm', 'attention', 'shortconv', 'swiglu', 'add', 'add_norm']);
+const wts = (...names) => names.map((n) => n + '.weight');
+const MODULES = {
+  norm: (t) => wts(t),
+  add_norm: (t) => wts(t),
+  add: () => [],
+  attention: (_, C) => wts('attn_q', 'attn_k', 'attn_v', 'attn_output', ...(C.qkNorm ? ['attn_q_norm', 'attn_k_norm'] : [])),
+  shortconv: () => wts('shortconv.in_proj', 'shortconv.conv', 'shortconv.out_proj'),
+  swiglu: () => wts('ffn_gate', 'ffn_up', 'ffn_down'),
+};
+const ROPE = { neox: K.rope, normal: K.ropeNormal };
 
 export class Decoder {
   static seqs = 0;
@@ -40,6 +51,14 @@ export class Decoder {
   static layer(L) { throw new Error('a model lists its layer modules'); }
   /** Throws if Tilde can't run this file (e.g. unsupported weight formats). */
   static check(g) {}
+  /** Per-head RMSNorm on q and k (blk.N.attn_q_norm, attn_k_norm) before RoPE. Llama-style models have none. */
+  static qkNorm = true;
+  /** RoPE pairing: 'neox' rotates dims i and i+64 of each head (Qwen3, LFM3), 'normal' 2i and 2i+1 (Llama). */
+  static rope = 'neox';
+  /** Global layers divide RoPE frequencies by rope_freqs.weight. The file must have it when this is set, and not otherwise. */
+  static ropeFreqs = false;
+  /** RoPE base of sliding-window layers when the GGUF has no rope.freq_base_swa (unset: such a file is an error). */
+  static swaRopeBase = undefined;
 
   /**
    * Streams a GGUF of this architecture into GPU memory.
@@ -65,16 +84,22 @@ export class Decoder {
     /** Tokens per forward pass now; adapts between 8 and maxChunk (activations are sized for maxChunk). */
     this.chunk = chunk;
     this.maxChunk = Math.max(chunk, maxChunk);
-    this.nLayer = archKey(g, 'block_count');
-    this.nEmbd = archKey(g, 'embedding_length');
-    this.nFF = archKey(g, 'feed_forward_length');
-    this.eps = archKey(g, 'attention.layer_norm_rms_epsilon');
-    this.ropeBase = archKey(g, 'rope.freq_base');
-    this.ropeBaseSWA = archKey(g, 'rope.freq_base_swa');
-    this.window = archKey(g, 'attention.sliding_window');
-    this.nHead = archKey(g, 'attention.head_count');
+    const C = this.constructor;
+    // A missing key would otherwise turn into NaN somewhere on the GPU and come out as garbage text.
+    const need = (key) => {
+      const v = archKey(g, key);
+      if (v === undefined) throw new Error(`this GGUF has no ${g.kv['general.architecture']}.${key}, which ${C.name} needs`);
+      return v;
+    };
+    this.nLayer = need('block_count');
+    this.nEmbd = need('embedding_length');
+    this.nFF = need('feed_forward_length');
+    this.eps = need('attention.layer_norm_rms_epsilon');
+    this.ropeBase = need('rope.freq_base');
+    this.nHead = need('attention.head_count');
+    if (!ROPE[C.rope]) throw new Error(`unknown RoPE pairing: ${C.rope}`);
     // A number, or one per layer (LFM3: 0 on short-conv layers).
-    const kv = archKey(g, 'attention.head_count_kv');
+    const kv = need('attention.head_count_kv');
     const swa = archKey(g, 'attention.sliding_window_pattern');
     const kvAt = (i) => (Array.isArray(kv) ? kv[i] : kv);
     this.nKV = Array.isArray(kv) ? Math.max(...kv) : kv;
@@ -84,12 +109,18 @@ export class Decoder {
     this.qDim = this.nHead * 128;
     this.kvDim = this.nKV * 128;
     this.layers = Array.from({ length: this.nLayer }, (_, i) => ({ i, attn: kvAt(i) > 0, swa: !!swa?.[i] }));
+    if (this.layers.some((L) => L.swa)) {
+      this.window = need('attention.sliding_window');
+      this.ropeBaseSWA = archKey(g, 'rope.freq_base_swa') ?? C.swaRopeBase;
+      if (this.ropeBaseSWA === undefined) throw new Error(`this GGUF has sliding-window layers but no ${g.kv['general.architecture']}.rope.freq_base_swa`);
+    }
     /** Per layer: [module, tensor] pairs from the model's table. */
-    this.plan = this.layers.map((L) => this.constructor.layer(L).map((s) => {
+    this.plan = this.layers.map((L) => C.layer(L).map((s) => {
       const [op, t] = s.split(' ');
-      if (!MODULES.has(op)) throw new Error(`unknown layer module: ${op}`);
+      if (!MODULES[op]) throw new Error(`unknown layer module: ${op}`);
       return [op, t];
     }));
+    this.#checkTensors();
     const H = this.nHead, KV = this.nKV;
     const attn = (gated) => ({
       kvWrite: K.kvWriteFor(KV), scores: K.attnScoresFor(H, KV), out: K.attnOutFor(H, KV, gated), flash: K.attnFlashFor(H, KV, gated),
@@ -115,6 +146,17 @@ export class Decoder {
     this.est = new Map();
   }
 
+  // Every tensor the table names must be in the file, checked from the header before any weights download.
+  #checkTensors() {
+    const C = this.constructor, have = new Set(this.gguf.tensors.map((t) => t.name));
+    const need = ['token_embd.weight', 'output_norm.weight'];
+    if (C.ropeFreqs) need.push('rope_freqs.weight');
+    else if (have.has('rope_freqs.weight')) throw new Error(`this GGUF scales RoPE by rope_freqs.weight, which ${C.name} doesn't apply`);
+    this.plan.forEach((ops, i) => { for (const [op, t] of ops) need.push(...MODULES[op](t, C).map((n) => `blk.${i}.${n}`)); });
+    const missing = need.filter((n) => !have.has(n));
+    if (missing.length) throw new Error(`${C.name} needs ${missing.length} tensor${missing.length > 1 ? 's' : ''} this GGUF doesn't have: ${missing.slice(0, 4).join(', ')}${missing.length > 4 ? ', …' : ''}`);
+  }
+
   #allocState() {
     const gpu = this.gpu, T = this.maxChunk, E = this.nEmbd, F = this.nFF;
     const f = (n, tag = 'activations') => gpu.buffer(n * 4, tag);
@@ -124,7 +166,8 @@ export class Decoder {
     this.a = {
       x: f(T * E), h: f(T * E), y: f(T * E), att: f(T * Math.max(E, this.qDim)),
       ...(ops.has('shortconv') && { bcx: f(T * 3 * E) }),
-      q: f(T * this.qDim), qn: f(T * this.qDim), k: f(T * this.kvDim), kn: f(T * this.kvDim), v: f(T * this.kvDim),
+      q: f(T * this.qDim), k: f(T * this.kvDim), v: f(T * this.kvDim),
+      ...(this.constructor.qkNorm && { qn: f(T * this.qDim), kn: f(T * this.kvDim) }),
       ...(gated && { gate: f(T * this.nHead) }),
       g: f(T * F), u: f(T * F), S: f(Math.min(T, FLASH_FROM - 1) * this.nHead * this.ctx), headIn: f(E), logits: f(this.vocab),
       tok: gpu.buffer(T * 4, 'activations'), ones: f(64),
@@ -346,19 +389,24 @@ export class Decoder {
     this.#matmul(enc, p + 'attn_k.weight', a.h, a.k, T);
     this.#matmul(enc, p + 'attn_v.weight', a.h, a.v, T);
     if (gated) this.#matmul(enc, p + 'attn_gate.weight', a.h, a.gate, T);
-    this.#norm(enc, a.q, this.w[p + 'attn_q_norm.weight'].buf, a.qn, T * H, 128);
-    this.#norm(enc, a.k, this.w[p + 'attn_k_norm.weight'].buf, a.kn, T * KV, 128);
+    const C = this.constructor;
+    let q = a.q, kk = a.k;
+    if (C.qkNorm) {
+      this.#norm(enc, a.q, this.w[p + 'attn_q_norm.weight'].buf, a.qn, T * H, 128);
+      this.#norm(enc, a.k, this.w[p + 'attn_k_norm.weight'].buf, a.kn, T * KV, 128);
+      q = a.qn; kk = a.kn;
+    }
     const base = L.swa ? this.ropeBaseSWA : this.ropeBase;
-    const factors = (!L.swa && this.w['rope_freqs.weight']?.buf) || a.ones;
-    gpu.dispatch(enc, K.rope, [this.#uf([H, pos0, base, 0], [2]), a.qn, factors], T * H);
-    gpu.dispatch(enc, K.rope, [this.#uf([KV, pos0, base, 0], [2]), a.kn, factors], T * KV);
-    gpu.dispatch(enc, k.kvWrite, [this.#u(pos0, c.slots, 0, 0), a.kn, a.v, c.k, c.v], T);
+    const factors = !L.swa && C.ropeFreqs ? this.w['rope_freqs.weight'].buf : a.ones;
+    gpu.dispatch(enc, ROPE[C.rope], [this.#uf([H, pos0, base, 0], [2]), q, factors], T * H);
+    gpu.dispatch(enc, ROPE[C.rope], [this.#uf([KV, pos0, base, 0], [2]), kk, factors], T * KV);
+    gpu.dispatch(enc, k.kvWrite, [this.#u(pos0, c.slots, 0, 0), kk, a.v, c.k, c.v], T);
     const Lk = Math.min(pos0 + T, c.slots);
     const win = L.swa ? this.window : 0xffffffff;
     if (T >= FLASH_FROM) {
-      gpu.dispatch(enc, k.flash, [this.#u(pos0, T, c.slots, Lk, win, 0, 0, 0), a.qn, c.k, c.v, ...gate, a.att], [Math.ceil(T / (16 / (H / KV))), KV]);
+      gpu.dispatch(enc, k.flash, [this.#u(pos0, T, c.slots, Lk, win, 0, 0, 0), q, c.k, c.v, ...gate, a.att], [Math.ceil(T / (16 / (H / KV))), KV]);
     } else {
-      gpu.dispatch(enc, k.scores, [this.#u(pos0, T, c.slots, Lk, win, this.ctx, 0, 0), a.qn, c.k, a.S], [Math.ceil(Lk / 64), T * H]);
+      gpu.dispatch(enc, k.scores, [this.#u(pos0, T, c.slots, Lk, win, this.ctx, 0, 0), q, c.k, a.S], [Math.ceil(Lk / 64), T * H]);
       gpu.dispatch(enc, K.softmax, [this.#u(Lk, this.ctx, 0, 0), a.S], T * H);
       gpu.dispatch(enc, k.out, [this.#u(Lk, this.ctx, 0, 0), a.S, c.v, ...gate, a.att], T * H);
     }
