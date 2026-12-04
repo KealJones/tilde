@@ -56,6 +56,13 @@ export async function clearCache(cacheName = 'tilde-v1') {
 const sizeReq = (key) => new Request(`https://tilde.cache/${encodeURIComponent(key)}/size`);
 const pieceReq = (key, i) => new Request(`https://tilde.cache/${encodeURIComponent(key)}/${PIECE}/${i}`);
 
+// Which pieces of a file are cached, from the cache's keys alone. Never cache.match a piece just to see if it's there:
+// iPhone Safari reads the whole 16 MB body into the page on a match, and over a 1 GB model that kills the tab.
+async function storedPieces(cache, key) {
+  const prefix = `https://tilde.cache/${encodeURIComponent(key)}/${PIECE}/`;
+  return new Set((await cache.keys()).map((r) => r.url).filter((u) => u.startsWith(prefix)).map((u) => Number(u.slice(prefix.length))));
+}
+
 /**
  * Downloads a whole file into the cache, piece by piece (resumable: pieces already there are skipped), so a later
  * load reads it from disk. `source` is a ByteSource for `url` (default: Range requests).
@@ -72,13 +79,14 @@ export async function cacheFile(url, { key = url, cacheName = 'tilde-v1', source
   if (!size) throw new Error(`${url}: the server didn't say how big the file is`);
   const n = Math.ceil(size / PIECE);
   const lenOf = (i) => Math.min(PIECE, size - i * PIECE);
+  const have = await storedPieces(cache, key);
   let done = 0;
   for (let i = 0; i < n; i++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    if (!(await cache.match(pieceReq(key, i)))) {
+    if (!have.has(i)) {
       // A server that ignores Range (src.rangeIgnored): the rest of the file in one request, cut into pieces as it
       // streams, instead of the whole file again for every piece.
-      if (src.rangeIgnored && src.stream) { await streamRest(cache, key, src, i, n, lenOf, done, size, onProgress, signal); break; }
+      if (src.rangeIgnored && src.stream) { await streamRest(cache, key, src, i, n, lenOf, done, size, onProgress, signal, have); break; }
       const base = done;
       const bytes = await readUpTo(src, i * PIECE, lenOf(i), { signal, onBytes: (got) => onProgress?.(base + got, size) });
       await cache.put(pieceReq(key, i), new Response(bytes));
@@ -90,12 +98,12 @@ export async function cacheFile(url, { key = url, cacheName = 'tilde-v1', source
 }
 
 // Pieces `from`… taken from one streamed response; pieces already cached are skipped over, not stored again.
-async function streamRest(cache, key, src, from, n, lenOf, done, size, onProgress, signal) {
+async function streamRest(cache, key, src, from, n, lenOf, done, size, onProgress, signal, stored) {
   const reader = await src.stream(from * PIECE, { signal });
   try {
     for (let i = from; i < n; i++) {
       const len = lenOf(i);
-      const have = await cache.match(pieceReq(key, i));
+      const have = stored.has(i);
       const buf = new Uint8Array(len);
       let got = 0;
       while (got < len) {
@@ -121,8 +129,9 @@ export async function cachedFileInfo(key, cacheName = 'tilde-v1', { size: known 
   const cache = await caches.open(cacheName);
   const size = Number(await (await cache.match(sizeReq(key)))?.text()) || known || 0;
   if (!size) return { size: 0, stored: 0, complete: false };
+  const have = await storedPieces(cache, key);
   let stored = 0;
-  for (let i = 0; i < Math.ceil(size / PIECE); i++) if (await cache.match(pieceReq(key, i))) stored += Math.min(PIECE, size - i * PIECE);
+  for (let i = 0; i < Math.ceil(size / PIECE); i++) if (have.has(i)) stored += Math.min(PIECE, size - i * PIECE);
   return { size, stored, complete: stored === size };
 }
 
