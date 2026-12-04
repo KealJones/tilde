@@ -11,7 +11,9 @@ GPU; ~3 s per GPU command buffer). Read docs/design.md first; it is the contract
 - GPU only. No CPU fallback path.
 - Kernels must not need `shader-f16`: store halves in u32 and use `unpack2x16float`.
 - Model-specific code lives in one file per architecture (src/models/<arch>.js). Language models extend `Decoder`
-  (src/models/decoder.js) and only list each layer's modules; a new layer kind goes in decoder.js as a module.
+  (src/models/decoder.js) and only list each layer's modules and settings; a new layer kind goes in decoder.js as
+  a module. `tests/decoder-trace.test.js` checks LFM3 and Qwen3 still make exactly the GPU calls recorded from main
+  (tests/fixtures/decoder-trace.json.gz); re-record it only for an intended change (command in the test).
 - Every kernel change is checked against the CPU reference (src/quant.js, src/ref/) and, for whole-model changes,
   against llama.cpp logits for the same tokens.
 

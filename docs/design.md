@@ -36,8 +36,11 @@ frames does not buy memory.
 7. **No build step.** Plain ES modules with JSDoc types, served as-is (GitHub Pages works). Model-specific code
    lives in one file per architecture (LFM3, Qwen3), imported on demand by the GGUF's `general.architecture`. The
    language models share `src/models/decoder.js` (loading, KV and conv state, submit sizing, the layer loop) and each
-   file lists the modules its layers run (`norm`, `attention`, `shortconv`, `swiglu`, `add`, `add_norm`); the
-   attention kernels take the head counts as parameters, so a new GQA model is mostly a new table.
+   file lists the modules its layers run (`norm`, `attention`, `shortconv`, `swiglu`, `add`, `add_norm`) plus three
+   settings (q/k norm on or off, NeoX or Llama RoPE pairing, `rope_freqs` factors). A GQA model with 128-wide heads,
+   RMSNorm and SwiGLU is a table (Llama 3.2 3B, Mistral 7B and SmolLM2 1.7B are that shape); 64- or 256-wide heads,
+   GELU, softcapping, a per-layer FFN width or anything else needs a new module or kernel first. Loading checks the
+   GGUF has every tensor and key the table needs before any weights download.
 
 ## Model input
 

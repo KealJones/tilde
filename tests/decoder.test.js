@@ -27,7 +27,7 @@ function mockGpu() {
 }
 
 // A tiny GGUF header (zero weights) with LFM3's or Qwen3's tensor names.
-function fakeGGUF(arch, { E, n, H, kv, swa }) {
+function fakeGGUF(arch, { E, n, H, kv, swa, qkNorm = true, ropeFreqs = arch === 'lfm3' }) {
   const tensors = [], size = { Q4_0: (c) => (c / 32) * 18, Q6_K: (c) => (c / 256) * 210, F32: (c) => c * 4 };
   let offset = 0;
   const t = (name, dims, typeName) => {
@@ -37,6 +37,7 @@ function fakeGGUF(arch, { E, n, H, kv, swa }) {
   };
   const F = 256, V = 256, kvAt = (i) => (Array.isArray(kv) ? kv[i] : kv);
   t('token_embd.weight', [E, V], 'Q6_K'); t('output_norm.weight', [E], 'F32');
+  if (ropeFreqs) t('rope_freqs.weight', [64], 'F32');
   for (let i = 0; i < n; i++) {
     const p = `blk.${i}.`;
     for (const w of ['attn_norm', 'ffn_norm', ...(arch === 'lfm3' ? ['post_attention_norm', 'post_ffw_norm'] : [])]) t(p + w + '.weight', [E], 'F32');
@@ -44,7 +45,7 @@ function fakeGGUF(arch, { E, n, H, kv, swa }) {
     if (kvAt(i)) {
       t(p + 'attn_q.weight', [E, H * 128], 'Q4_0'); t(p + 'attn_k.weight', [E, kvAt(i) * 128], 'Q4_0');
       t(p + 'attn_v.weight', [E, kvAt(i) * 128], 'Q4_0'); t(p + 'attn_output.weight', [H * 128, E], 'Q4_0');
-      t(p + 'attn_q_norm.weight', [128], 'F32'); t(p + 'attn_k_norm.weight', [128], 'F32');
+      if (qkNorm) { t(p + 'attn_q_norm.weight', [128], 'F32'); t(p + 'attn_k_norm.weight', [128], 'F32'); }
       if (arch === 'lfm3') t(p + 'attn_gate.weight', [E, H], 'Q4_0');
     } else {
       t(p + 'shortconv.in_proj.weight', [E, 3 * E], 'Q4_0'); t(p + 'shortconv.conv.weight', [3, E], 'F32');
@@ -62,7 +63,7 @@ function fakeGGUF(arch, { E, n, H, kv, swa }) {
   return { kv: kvs, tensors };
 }
 
-const src = { read: async (o, n) => new Uint8Array(n) };
+const src = { reads: 0, read: async (o, n) => { src.reads++; return new Uint8Array(n); } };
 const count = (gpu, code) => gpu.kernels.filter((c) => c === code).length;
 
 test('LFM3 runs its conv and gated attention layers from the table', async () => {
@@ -91,4 +92,38 @@ test('an unknown layer module fails at load, not mid-forward', async () => {
   const { Decoder } = await import('../src/models/decoder.js');
   class Bad extends Decoder { static arch = 'qwen3'; static layer = () => ['norm attn_norm', 'moe']; }
   await assert.rejects(Bad.load(mockGpu(), src, { gguf: fakeGGUF('qwen3', { E: 1024, n: 1, H: 16, kv: 8 }) }), /unknown layer module: moe/);
+});
+
+test('a Llama-style table: no q/k norm, Llama RoPE pairing', async () => {
+  const { Decoder } = await import('../src/models/decoder.js');
+  class Llamaish extends Decoder {
+    static arch = 'qwen3'; static qkNorm = false; static rope = 'normal';
+    static layer = () => ['norm attn_norm', 'attention', 'add', 'norm ffn_norm', 'swiglu', 'add'];
+  }
+  const gpu = mockGpu();
+  const m = await Llamaish.load(gpu, src, { ctx: 64, chunk: 8, gguf: fakeGGUF('qwen3', { E: 1024, n: 2, H: 16, kv: 8, qkNorm: false }) });
+  assert.ok(!m.a.qn && !m.a.kn);
+  await m.forward([1, 2, 3]);
+  assert.equal(count(gpu, K.ropeNormal), 4); // q and k × 2 layers
+  assert.equal(count(gpu, K.rope), 0);
+});
+
+test('a table naming a tensor the file lacks fails from the header, before any weights download', async () => {
+  const { Qwen3 } = await import('../src/models/qwen3.js');
+  const g = fakeGGUF('qwen3', { E: 1024, n: 2, H: 16, kv: 8, qkNorm: false });
+  const before = src.reads;
+  await assert.rejects(Qwen3.load(mockGpu(), src, { gguf: g }), /Qwen3 needs 4 tensors this GGUF doesn't have: blk\.0\.attn_q_norm\.weight/);
+  assert.equal(src.reads, before);
+});
+
+test('RoPE inputs are never filled in silently', async () => {
+  const { LFM3 } = await import('../src/models/lfm3.js');
+  const { Qwen3 } = await import('../src/models/qwen3.js');
+  const lfm = (o) => fakeGGUF('lfm3', { E: 2048, n: 2, H: 16, kv: [0, 4], swa: [0, 1], ...o });
+  await assert.rejects(LFM3.load(mockGpu(), src, { gguf: lfm({ ropeFreqs: false }) }), /rope_freqs\.weight/);
+  const g = lfm(); delete g.kv['lfm3.rope.freq_base_swa'];
+  await assert.rejects(LFM3.load(mockGpu(), src, { gguf: g }), /rope\.freq_base_swa/);
+  await assert.rejects(Qwen3.load(mockGpu(), src, { gguf: fakeGGUF('qwen3', { E: 1024, n: 1, H: 16, kv: 8, ropeFreqs: true }) }), /doesn't apply/);
+  const q = fakeGGUF('qwen3', { E: 1024, n: 1, H: 16, kv: 8 }); delete q.kv['qwen3.rope.freq_base'];
+  await assert.rejects(Qwen3.load(mockGpu(), src, { gguf: q }), /qwen3\.rope\.freq_base/);
 });

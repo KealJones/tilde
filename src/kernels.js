@@ -174,6 +174,25 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
   V[base + i + 64u] = a * s + b * c;
 }`;
 
+/** RoPE with Llama's pairing (llama.cpp's NORM type): rotates dims 2i and 2i+1 of each 128-wide head; `rope` pairs i
+ * and i+64 (NEOX). Same uniforms and bindings as `rope`. */
+export const ropeNormal = /* wgsl */ `
+struct P { H: u32, pos0: u32, base: f32, pad: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> V: array<f32>;
+@group(0) @binding(2) var<storage, read> factors: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let t = wid.x / p.H;
+  let base = wid.x * 128u;
+  let i = lid.x;
+  let theta = f32(p.pos0 + t) * pow(p.base, -2.0 * f32(i) / 128.0) / factors[i];
+  let c = cos(theta); let s = sin(theta);
+  let a = V[base + 2u * i]; let b = V[base + 2u * i + 1u];
+  V[base + 2u * i] = a * c - b * s;
+  V[base + 2u * i + 1u] = a * s + b * c;
+}`;
+
 /** Writes K and V rows [T, KVH, 128] into ring caches of `slots` slots at position pos0 + t, as f16 pairs in u32
  * (llama.cpp's default KV type, and half the memory). */
 export const kvWriteFor = (KVH) => /* wgsl */ `

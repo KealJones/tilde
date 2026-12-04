@@ -95,6 +95,26 @@ async function topkCase(gpu, n) {
   return ok;
 }
 
+// RoPE on [T, H, 128] at pos0, both pairings, against CPU math: NeoX rotates (i, i+64), Llama's 'normal' (2i, 2i+1).
+async function ropeCase(gpu, style, H, T, pos0, base) {
+  const v = rnd(T * H * 128), f = Float32Array.from({ length: 64 }, () => 0.5 + Math.random());
+  const V = gpu.buffer(v.length * 4), F = gpu.buffer(64 * 4);
+  gpu.device.queue.writeBuffer(V, 0, v); gpu.device.queue.writeBuffer(F, 0, f);
+  const u = new Uint32Array(4); u[0] = H; u[1] = pos0; new Float32Array(u.buffer)[2] = base;
+  await gpu.run((enc) => gpu.dispatch(enc, style === 'neox' ? K.rope : K.ropeNormal, [u, V, F], T * H));
+  const got = new Float32Array(await gpu.read(V, v.length * 4));
+  let maxd = 0;
+  for (let t = 0; t < T; t++) for (let h = 0; h < H; h++) for (let i = 0; i < 64; i++) {
+    const o = (t * H + h) * 128, [ia, ib] = style === 'neox' ? [o + i, o + i + 64] : [o + 2 * i, o + 2 * i + 1];
+    const th = (pos0 + t) * Math.pow(base, -2 * i / 128) / f[i], c = Math.cos(th), s = Math.sin(th);
+    maxd = Math.max(maxd, Math.abs(got[ia] - (v[ia] * c - v[ib] * s)), Math.abs(got[ib] - (v[ia] * s + v[ib] * c)));
+  }
+  gpu.free(V); gpu.free(F);
+  const ok = maxd < 1e-3; // f32 cos/sin of angles up to ~1000 rad
+  log(`rope ${style} H ${H} T ${T} pos0 ${pos0}: max |diff| ${maxd.toExponential(2)}`, ok ? 'ok' : 'FAIL');
+  return ok;
+}
+
 // Fused attention vs CPU math: H query heads over KVH KV heads, T new tokens at pos0, L slots (a ring when slots < pos0 + T).
 async function flashCase(gpu, H, KVH, gated, T, pos0, slots, window = 0xffffffff) {
   const L = Math.min(pos0 + T, slots), G = H / KVH;
@@ -140,6 +160,7 @@ try {
   if (only !== 'flash') for (const [r, k] of [[8, 32], [13, 2048], [300, 7680], [33000, 64]]) ok = (await matvecCase(gpu, r, k)) && ok;
   if (!only) {
   for (const n of [256, 1000, 128000]) ok = (await topkCase(gpu, n)) && ok;
+  for (const style of ['neox', 'normal']) for (const [h, t, p0, b] of [[16, 3, 0, 1e6], [8, 5, 700, 1e4]]) ok = (await ropeCase(gpu, style, h, t, p0, b)) && ok;
   for (const [r, k, t] of [[10, 64, 3], [1000, 1024, 17], [151936, 1024, 2]]) ok = (await embedQ4Case(gpu, r, k, t)) && ok;
   for (const [r, k, t] of [[64, 64, 32], [100, 96, 5], [200, 256, 33], [130, 128, 64], [7, 32, 70]]) ok = (await gemmCase(gpu, r, k, t)) && ok;
   for (const [r, k, t] of [[64, 64, 64], [100, 96, 5], [200, 256, 33], [130, 128, 64], [7, 32, 70], [1024, 1024, 130]]) ok = (await gemmCase(gpu, r, k, t, 'gemmQ4_0x64', 64)) && ok;
